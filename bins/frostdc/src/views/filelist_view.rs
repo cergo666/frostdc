@@ -1,4 +1,5 @@
 use crate::app::{ActiveTab, DcApp};
+use crate::icons::ic;
 use crate::theme::format_bytes;
 use dc_core::AdlSearchRule;
 use dc_storage::DirectoryNode;
@@ -6,7 +7,10 @@ use egui_extras::{Column, TableBuilder};
 
 pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        if ui.button("🔄 Моя шара (предпросмотр)").clicked() {
+        if ui
+            .button(format!("{} Моя шара (предпросмотр)", ic::ARROWS_CLOCKWISE))
+            .clicked()
+        {
             match app.engine.preview_own_filelist() {
                 Ok(name) => {
                     app.selected_filelist = Some(name);
@@ -16,7 +20,13 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                 Err(e) => app.status_banner = format!("Ошибка: {e}"),
             }
         }
-        if ui.button("📂 Открыть (.xml / .bz2 / .zst)...").clicked() {
+        if ui
+            .button(format!(
+                "{} Открыть (.xml / .bz2 / .zst)...",
+                ic::FOLDER_OPEN
+            ))
+            .clicked()
+        {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("DC Filelists", &["xml", "bz2", "zst", "zstd"])
                 .pick_file()
@@ -118,7 +128,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                         }
                     }
                     app.status_banner = format!("Добавлено в очередь: {count} файлов");
-                    app.active_tab = ActiveTab::Transfers;
+                    app.active_tab = ActiveTab::Queue;
                 }
             });
 
@@ -166,7 +176,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                             if !f.tth.is_empty() && ui.small_button("Скачать").clicked() {
                                 let _ = app.engine.add_queue_item(&f.tth, &f.name, f.size);
                                 app.status_banner = format!("В очереди: {}", f.name);
-                                app.active_tab = ActiveTab::Transfers;
+                                app.active_tab = ActiveTab::Queue;
                             }
                         });
                     });
@@ -184,7 +194,7 @@ fn render_dir_tree(
     let label = if current_path.is_empty() {
         "/ (корень)".to_string()
     } else {
-        format!("📁 {}", node.name)
+        format!("{} {}", ic::FOLDER, node.name)
     };
     let is_sel = current_path == selected;
     if ui.selectable_label(is_sel, label).clicked() {

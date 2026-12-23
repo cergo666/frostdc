@@ -2,7 +2,7 @@
 //! with strict per-hub encoding, Hub Failover rotation, `DHT0` peer harvesting, and bounded buffers.
 
 use crate::engine::{ChatMessage, EngineEvent, OnlineUser};
-use crate::geoip::GeoIpService;
+use crate::geoip::{normalize_country, GeoIpService};
 use crate::rate_limit::is_private_or_local_ip;
 use crate::search::SearchResultItem;
 use crate::tls::TlsMaterial;
@@ -12,7 +12,7 @@ use dc_proto::{
     AdcCommand, AdcMessage, AdcType, Cid, HubUrl, NmdcCommand, NmdcEncoding, Pid,
 };
 use dc_storage::{HashedFileRecord, ShareIndexer, Storage};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ pub enum HubCommand {
         tth: Option<String>,
         token: String,
     },
+    SetEncoding(String),
     Disconnect,
 }
 
@@ -234,20 +235,50 @@ async fn run_nmdc_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let enc = NmdcEncoding::from_label(&cfg.encoding);
+    let mut enc = NmdcEncoding::from_label(&cfg.encoding);
+    let mut detected_cp1251 = false;
     let mut read_buf = vec![0u8; 8192];
     let mut pending = Vec::<u8>::new();
     let mut users: HashMap<String, OnlineUser> = HashMap::new();
+    let mut ops: HashSet<String> = HashSet::new();
+    let mut bots: HashSet<String> = HashSet::new();
+    let mut users_dirty = false;
+    let mut flush_tick = tokio::time::interval(Duration::from_millis(250));
     let mut sent_nick = false;
+
+    let encode_out = |text: &str, enc: &NmdcEncoding, cp1251: bool| -> Vec<u8> {
+        if enc.is_auto() && cp1251 {
+            NmdcEncoding::windows_1251().encode(text)
+        } else {
+            enc.encode(text)
+        }
+    };
 
     loop {
         tokio::select! {
+            _ = flush_tick.tick() => {
+                if users_dirty {
+                    users_dirty = false;
+                    let _ = events.send(EngineEvent::UsersUpdated {
+                        hub_url: cfg.url.clone(),
+                        users: users.values().cloned().collect(),
+                    });
+                }
+            }
             Some(cmd) = rx.recv() => {
                 match cmd {
                     HubCommand::Disconnect => return true,
+                    HubCommand::SetEncoding(label) => {
+                        enc = NmdcEncoding::from_label(&label);
+                        detected_cp1251 = false;
+                        let _ = events.send(EngineEvent::HubEncoding {
+                            hub_url: cfg.url.clone(),
+                            encoding: enc.label().to_string(),
+                        });
+                    }
                     HubCommand::Say(text) => {
                         let line = format!("<{}> {}|", cfg.nick, dc_proto::escape_nmdc(&text));
-                        if stream.write_all(&enc.encode(&line)).await.is_err() {
+                        if stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await.is_err() {
                             return false;
                         }
                     }
@@ -258,7 +289,7 @@ where
                             cfg.nick,
                             dc_proto::escape_nmdc(&message)
                         );
-                        if stream.write_all(&enc.encode(&line)).await.is_err() {
+                        if stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await.is_err() {
                             return false;
                         }
                     }
@@ -269,7 +300,7 @@ where
                             let q = text.replace(' ', "$");
                             format!("$Search Hub:{} F?F?0?1?{q}|", cfg.nick)
                         };
-                        if stream.write_all(&enc.encode(&line)).await.is_err() {
+                        if stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await.is_err() {
                             return false;
                         }
                     }
@@ -291,7 +322,16 @@ where
                     if frame.is_empty() {
                         continue;
                     }
-                    match NmdcCommand::parse_bytes(frame, &enc) {
+                    let (parsed_cmd, detected) = NmdcCommand::parse_bytes_with_detect(frame, &enc);
+                    if detected.is_some() && !detected_cp1251 {
+                        detected_cp1251 = true;
+                        let display = if enc.is_auto() { "AUTO (CP1251)" } else { "CP1251 (fallback)" };
+                        let _ = events.send(EngineEvent::HubEncoding {
+                            hub_url: cfg.url.clone(),
+                            encoding: display.to_string(),
+                        });
+                    }
+                    match parsed_cmd {
                         NmdcCommand::Lock { lock, .. } => {
                             if is_extended_lock(&lock) {
                                 let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch|").await;
@@ -303,25 +343,25 @@ where
                             let _ = stream.write_all(&key_cmd).await;
                             if !sent_nick {
                                 let vn = format!("$ValidateNick {}|", cfg.nick);
-                                let _ = stream.write_all(&enc.encode(&vn)).await;
+                                let _ = stream.write_all(&encode_out(&vn, &enc, detected_cp1251)).await;
                                 sent_nick = true;
                             }
                         }
                         NmdcCommand::GetPass => {
                             let line = format!("$MyPass {}|", cfg.password);
-                            let _ = stream.write_all(&enc.encode(&line)).await;
+                            let _ = stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await;
                         }
                         NmdcCommand::Hello(nick) => {
                             if nick == cfg.nick {
                                 let _ = stream.write_all(b"$Version 1,0091|$GetNickList|").await;
                                 let myinfo = format!(
-                                    "$MyINFO $ALL {} {}<FrostDC V:0.1,M:P,H:1/0/0,S:{}> $ $100\x01${}${}$|",
+                                    "$MyINFO $ALL {} {}<FrostDC V:0.1,M:P,H:1/0/0,S:{}>$$100\x01${}${}$|",
                                     cfg.nick, cfg.description, cfg.slots, cfg.email, cfg.share_bytes
                                 );
-                                let _ = stream.write_all(&enc.encode(&myinfo)).await;
+                                let _ = stream.write_all(&encode_out(&myinfo, &enc, detected_cp1251)).await;
                                 let _ = events.send(EngineEvent::HubStatus {
                                     hub_url: cfg.url.clone(),
-                                    status: "Connected (NMDC)".into(),
+                                    status: "Подключён (NMDC)".into(),
                                     connected: true,
                                 });
                             }
@@ -331,6 +371,32 @@ where
                                 hub_url: cfg.url.clone(),
                                 name,
                             });
+                        }
+                        NmdcCommand::HubTopic(topic) => {
+                            let _ = events.send(EngineEvent::HubTopic {
+                                hub_url: cfg.url.clone(),
+                                topic,
+                            });
+                        }
+                        NmdcCommand::OpList(list) => {
+                            ops.clear();
+                            for nick in list {
+                                ops.insert(nick.clone());
+                                if let Some(u) = users.get_mut(&nick) {
+                                    u.is_op = true;
+                                }
+                            }
+                            users_dirty = true;
+                        }
+                        NmdcCommand::BotList(list) => {
+                            bots.clear();
+                            for nick in list {
+                                bots.insert(nick.clone());
+                                if let Some(u) = users.get_mut(&nick) {
+                                    u.is_bot = true;
+                                }
+                            }
+                            users_dirty = true;
                         }
                         NmdcCommand::Chat { nick, message } => {
                             let _ = events.send(EngineEvent::Chat(ChatMessage {
@@ -354,46 +420,52 @@ where
                         }
                         NmdcCommand::MyInfo(info) => {
                             let cid = Cid::from_nmdc_nick(&info.nick, &cfg.url).to_base32();
+                            let prev = users.get(&info.nick);
+                            let ip = prev.map(|p| p.ip.clone()).unwrap_or_default();
+                            let country = prev.map(|p| p.country.clone()).unwrap_or_default();
+                            let country_name = prev.map(|p| p.country_name.clone()).unwrap_or_default();
+                            let flag = prev.map(|p| p.flag.clone()).unwrap_or_default();
                             let entry = OnlineUser {
+                                is_op: ops.contains(&info.nick),
+                                is_bot: bots.contains(&info.nick),
                                 nick: info.nick.clone(),
                                 cid,
                                 sid: None,
                                 description: info.description,
                                 share_bytes: info.share_size,
                                 slots: info.slots.unwrap_or(0),
-                                ip: String::new(),
-                                country: String::new(),
-                                flag: String::new(),
-                                is_op: false,
-                                is_bot: false,
+                                client: info.client_version.unwrap_or_default(),
+                                connection: info.connection,
+                                email: info.email,
+                                is_active: info.active.unwrap_or(false),
+                                is_tls: info.is_tls,
+                                ip,
+                                country,
+                                country_name,
+                                flag,
                             };
                             users.insert(info.nick, entry);
-                            let _ = events.send(EngineEvent::UsersUpdated {
-                                hub_url: cfg.url.clone(),
-                                users: users.values().cloned().collect(),
-                            });
+                            users_dirty = true;
                         }
                         NmdcCommand::UserIp(pairs) => {
                             for (nick, ip) in pairs {
                                 if let Some(u) = users.get_mut(&nick) {
                                     u.ip = ip.clone();
                                     if let Some(c) = geoip.lookup_str(&ip) {
-                                        u.country = c.iso_code;
+                                        let (cc, cname) = normalize_country(&c.iso_code);
+                                        u.country = cc;
+                                        u.country_name = cname;
                                         u.flag = c.flag;
                                     }
                                 }
                             }
-                            let _ = events.send(EngineEvent::UsersUpdated {
-                                hub_url: cfg.url.clone(),
-                                users: users.values().cloned().collect(),
-                            });
+                            users_dirty = true;
                         }
                         NmdcCommand::Quit(nick) => {
                             users.remove(&nick);
-                            let _ = events.send(EngineEvent::UsersUpdated {
-                                hub_url: cfg.url.clone(),
-                                users: users.values().cloned().collect(),
-                            });
+                            ops.remove(&nick);
+                            bots.remove(&nick);
+                            users_dirty = true;
                         }
                         NmdcCommand::Search { source, params } => {
                             let matches = match_nmdc_search(storage, indexer, &params);
@@ -493,6 +565,7 @@ where
             Some(cmd) = rx.recv() => {
                 match cmd {
                     HubCommand::Disconnect => return true,
+                    HubCommand::SetEncoding(_) => {}
                     HubCommand::Say(text) => {
                         if let Some(ref sid) = my_sid {
                             let mut msg = AdcMessage::new(AdcType::Broadcast, AdcCommand::Msg).with_from(sid);

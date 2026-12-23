@@ -1,6 +1,7 @@
 //! FrostDC: compact cross-platform `egui` desktop client for Direct Connect (NMDC/ADC/DHT).
 
 mod app;
+mod icons;
 mod theme;
 mod views;
 
@@ -24,7 +25,6 @@ fn main() -> Result<()> {
     let engine = rt.block_on(DcEngine::start(paths))?;
     let handle = engine.handle();
 
-    // Handle optional CLI URI arguments (dchub://, adcs://, magnet:?...)
     let cli_uris: Vec<String> = std::env::args().skip(1).collect();
     if !cli_uris.is_empty() {
         let h = handle.clone();
@@ -41,19 +41,23 @@ fn main() -> Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 760.0])
-            .with_min_inner_size([860.0, 520.0])
+            .with_inner_size([1360.0, 820.0])
+            .with_min_inner_size([920.0, 560.0])
             .with_title("FrostDC"),
         ..Default::default()
     };
 
     let rt_handle = rt.handle().clone();
     let app_handle = handle.clone();
+    let snap = app_handle.snapshot();
+    let mode = snap.config.theme_mode.clone();
+    let scale = snap.config.ui_scale;
     let res = eframe::run_native(
         "FrostDC",
         options,
         Box::new(move |cc| {
-            theme::apply_dark(&cc.egui_ctx);
+            theme::setup_fonts(&cc.egui_ctx);
+            theme::apply_theme(&cc.egui_ctx, &mode, scale);
             Ok(Box::new(app::DcApp::new(app_handle, rt_handle)))
         }),
     );

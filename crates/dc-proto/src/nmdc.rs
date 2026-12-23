@@ -1,11 +1,12 @@
-//! NMDC protocol codec: `$Lock`/`$Key`, entity escaping, strict per-hub encoding, and command parsing.
+//! NMDC protocol codec: `$Lock`/`$Key`, entity escaping, AUTO UTF-8/CP1251 decoding, and command parsing.
 
 use crate::ProtoError;
 use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
-/// Per-hub text encoding (enforced strictly to prevent UTF-8 nick spoofing).
+/// Per-hub text encoding. Defaults to `"AUTO"`, which decodes valid UTF-8 as UTF-8 and
+/// seamlessly falls back to Windows-1251 for legacy Cyrillic NMDC hubs (such as `hub.feardc.net:411`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NmdcEncoding {
     label: String,
@@ -13,11 +14,17 @@ pub struct NmdcEncoding {
 
 impl Default for NmdcEncoding {
     fn default() -> Self {
-        Self::utf8()
+        Self::auto()
     }
 }
 
 impl NmdcEncoding {
+    pub fn auto() -> Self {
+        Self {
+            label: "AUTO".to_string(),
+        }
+    }
+
     pub fn utf8() -> Self {
         Self {
             label: "UTF-8".to_string(),
@@ -33,7 +40,8 @@ impl NmdcEncoding {
     pub fn from_label(label: &str) -> Self {
         let trimmed = label.trim();
         let canonical = match trimmed.to_ascii_lowercase().as_str() {
-            "" | "utf-8" | "utf8" => "UTF-8",
+            "" | "auto" | "авто" => "AUTO",
+            "utf-8" | "utf8" => "UTF-8",
             "cp1251" | "windows-1251" | "win1251" => "windows-1251",
             "cp1252" | "windows-1252" | "latin1" | "iso-8859-1" => "windows-1252",
             "cp1250" | "windows-1250" => "windows-1250",
@@ -45,7 +53,7 @@ impl NmdcEncoding {
                         label: enc.name().to_string(),
                     };
                 }
-                "UTF-8"
+                "AUTO"
             }
         };
         Self {
@@ -53,21 +61,46 @@ impl NmdcEncoding {
         }
     }
 
+    pub fn is_auto(&self) -> bool {
+        self.label.eq_ignore_ascii_case("AUTO")
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
 
     pub fn encoding(&self) -> &'static Encoding {
-        Encoding::for_label(self.label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+        if self.is_auto() {
+            encoding_rs::UTF_8
+        } else {
+            Encoding::for_label(self.label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+        }
+    }
+
+    /// Decodes bytes with smart UTF-8 -> Windows-1251 fallback when set to `AUTO` or `UTF-8`.
+    /// Returns `(decoded_string, Some(WINDOWS_1251))` when a legacy CP1251 frame is detected.
+    pub fn decode_smart(&self, bytes: &[u8]) -> (String, Option<&'static Encoding>) {
+        if self.is_auto() || self.label.eq_ignore_ascii_case("UTF-8") {
+            match std::str::from_utf8(bytes) {
+                Ok(s) => (s.to_string(), None),
+                Err(_) => {
+                    let (cow, _, _) = encoding_rs::WINDOWS_1251.decode(bytes);
+                    (cow.into_owned(), Some(encoding_rs::WINDOWS_1251))
+                }
+            }
+        } else {
+            let (cow, _, _) = self.encoding().decode(bytes);
+            (cow.into_owned(), None)
+        }
     }
 
     pub fn decode(&self, bytes: &[u8]) -> String {
-        let (cow, _, _) = self.encoding().decode(bytes);
-        cow.into_owned()
+        self.decode_smart(bytes).0
     }
 
     pub fn encode(&self, text: &str) -> Vec<u8> {
-        let (cow, _, _) = self.encoding().encode(text);
+        let enc = self.encoding();
+        let (cow, _, _) = enc.encode(text);
         match cow {
             Cow::Borrowed(b) => b.to_vec(),
             Cow::Owned(v) => v,
@@ -144,6 +177,10 @@ pub struct NmdcMyInfo {
     pub slots: Option<u32>,
     pub active: Option<bool>,
     pub client_version: Option<String>,
+    pub hubs_normal: u32,
+    pub hubs_reg: u32,
+    pub hubs_op: u32,
+    pub is_tls: bool,
 }
 
 impl NmdcMyInfo {
@@ -156,10 +193,13 @@ impl NmdcMyInfo {
         if parts.len() < 5 {
             return Err(ProtoError::InvalidNmdc("MyINFO too few $ segments".into()));
         }
-        let desc_raw = parts[0];
+        let desc_raw = parts[0].trim_end();
         let (description, tag) = if let Some(idx) = desc_raw.rfind('<') {
             if desc_raw.ends_with('>') {
-                (desc_raw[..idx].to_string(), desc_raw[idx..].to_string())
+                (
+                    desc_raw[..idx].trim_end().to_string(),
+                    desc_raw[idx..].to_string(),
+                )
             } else {
                 (desc_raw.to_string(), String::new())
             }
@@ -170,14 +210,15 @@ impl NmdcMyInfo {
         let conn_raw = parts[2];
         let (connection, flag) = if let Some((last_idx, _)) = conn_raw.char_indices().last() {
             let b = conn_raw.as_bytes()[conn_raw.len() - 1];
-            if b <= 15 {
-                (conn_raw[..last_idx].to_string(), b)
+            if b <= 0x3F && !b.is_ascii_alphanumeric() {
+                (conn_raw[..last_idx].trim().to_string(), b)
             } else {
-                (conn_raw.to_string(), 1)
+                (conn_raw.trim().to_string(), 1)
             }
         } else {
             (String::new(), 1)
         };
+        let is_tls = (flag & 0x10) != 0;
 
         let email = parts[3].to_string();
         let share_size = parts[4].trim().parse::<u64>().unwrap_or(0);
@@ -185,17 +226,34 @@ impl NmdcMyInfo {
         let mut slots = None;
         let mut active = None;
         let mut client_version = None;
+        let mut hubs_normal = 0;
+        let mut hubs_reg = 0;
+        let mut hubs_op = 0;
         if tag.starts_with('<') && tag.ends_with('>') {
             let inner = &tag[1..tag.len() - 1];
-            if let Some((ver, meta)) = inner.split_once(' ') {
-                client_version = Some(ver.to_string());
+            if let Some((name, meta)) = inner.split_once(' ') {
+                let mut ver = String::new();
                 for item in meta.split(',') {
-                    if let Some(m) = item.strip_prefix("M:") {
+                    if let Some(v) = item.strip_prefix("V:") {
+                        ver = v.to_string();
+                    } else if let Some(m) = item.strip_prefix("M:") {
                         active = Some(m.eq_ignore_ascii_case("A"));
                     } else if let Some(s) = item.strip_prefix("S:") {
                         slots = s.parse::<u32>().ok();
+                    } else if let Some(h) = item.strip_prefix("H:") {
+                        let nums: Vec<u32> = h.split('/').filter_map(|n| n.parse().ok()).collect();
+                        if nums.len() == 3 {
+                            hubs_normal = nums[0];
+                            hubs_reg = nums[1];
+                            hubs_op = nums[2];
+                        }
                     }
                 }
+                client_version = Some(if ver.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name} {ver}")
+                });
             }
         }
 
@@ -210,6 +268,10 @@ impl NmdcMyInfo {
             slots,
             active,
             client_version,
+            hubs_normal,
+            hubs_reg,
+            hubs_op,
+            is_tls,
         })
     }
 
@@ -310,24 +372,35 @@ pub enum NmdcCommand {
 }
 
 impl NmdcCommand {
-    /// Parses a single NMDC command frame (without trailing `|`) using the hub's strict encoding.
+    /// Parses a single NMDC command frame (without trailing `|`) using smart encoding fallback.
     pub fn parse_bytes(frame: &[u8], encoding: &NmdcEncoding) -> Self {
+        Self::parse_bytes_with_detect(frame, encoding).0
+    }
+
+    /// Parses a frame and returns `(command, Some(WINDOWS_1251))` if CP1251 fallback triggered.
+    pub fn parse_bytes_with_detect(
+        frame: &[u8],
+        encoding: &NmdcEncoding,
+    ) -> (Self, Option<&'static Encoding>) {
         if let Some(rest) = frame.strip_prefix(b"$Lock ") {
             let (lock, pk) = match rest.windows(4).position(|w| w == b" Pk=") {
                 Some(idx) => (&rest[..idx], encoding.decode(&rest[idx + 4..])),
                 None => (rest, String::new()),
             };
-            return Self::Lock {
-                lock: lock.to_vec(),
-                pk,
-            };
+            return (
+                Self::Lock {
+                    lock: lock.to_vec(),
+                    pk,
+                },
+                None,
+            );
         }
         if let Some(rest) = frame.strip_prefix(b"$Key ") {
-            return Self::Key(rest.to_vec());
+            return (Self::Key(rest.to_vec()), None);
         }
 
-        let line = encoding.decode(frame);
-        Self::parse_str(&line)
+        let (line, detected) = encoding.decode_smart(frame);
+        (Self::parse_str(&line), detected)
     }
 
     pub fn parse_str(line: &str) -> Self {
@@ -438,7 +511,6 @@ impl NmdcCommand {
             }
         }
         if let Some(rest) = line.strip_prefix("$To: ") {
-            // $To: <to> From: <from> $<from> <msg>
             if let Some((to, after_to)) = rest.split_once(" From: ") {
                 if let Some((from, msg_part)) = after_to.split_once(" $") {
                     let msg = msg_part
@@ -572,26 +644,33 @@ mod tests {
     }
 
     #[test]
-    fn cp1251_strict_encoding() {
-        let enc = NmdcEncoding::from_label("cp1251");
-        let text = "Привет";
-        let bytes = enc.encode(text);
-        assert_eq!(enc.decode(&bytes), text);
-        // Must differ from UTF-8 bytes so spoofing is impossible
-        assert_ne!(bytes, text.as_bytes());
+    fn auto_detects_feardc_cp1251_hubname() {
+        let raw_cp1251 = b"$HubName \xd0\xee\xf1\xf1\xe8\xff 1";
+        for label in ["AUTO", "UTF-8", "windows-1251"] {
+            let enc = NmdcEncoding::from_label(label);
+            let (cmd, detected) = NmdcCommand::parse_bytes_with_detect(raw_cp1251, &enc);
+            assert_eq!(cmd, NmdcCommand::HubName("Россия 1".to_string()));
+            if label == "AUTO" || label == "UTF-8" {
+                assert_eq!(detected, Some(encoding_rs::WINDOWS_1251));
+            }
+        }
     }
 
     #[test]
-    fn parse_myinfo_and_chat() {
+    fn parse_myinfo_tag_and_tls_flag() {
         let cmd = NmdcCommand::parse_str(
-            "$MyINFO $ALL Alice Hi!<DC++ V:0.884,M:A,H:1/0/0,S:5>$ $100\x01$a@b.c$123456$",
+            "$MyINFO $ALL Alice Hi!<FearDC V:1.9.0.6,M:A,H:1/2/3,S:5>$ $100\x11$a@b.c$123456$",
         );
         match cmd {
             NmdcCommand::MyInfo(info) => {
                 assert_eq!(info.nick, "Alice");
+                assert_eq!(info.description, "Hi!");
+                assert_eq!(info.client_version.as_deref(), Some("FearDC 1.9.0.6"));
                 assert_eq!(info.share_size, 123456);
                 assert_eq!(info.slots, Some(5));
                 assert_eq!(info.active, Some(true));
+                assert!(info.is_tls);
+                assert_eq!((info.hubs_normal, info.hubs_reg, info.hubs_op), (1, 2, 3));
             }
             _ => panic!("expected MyInfo"),
         }

@@ -32,13 +32,19 @@ pub struct OnlineUser {
     pub cid: String,
     pub sid: Option<String>,
     pub description: String,
+    pub client: String,
+    pub connection: String,
+    pub email: String,
     pub share_bytes: u64,
     pub slots: u32,
     pub ip: String,
     pub country: String,
+    pub country_name: String,
     pub flag: String,
     pub is_op: bool,
     pub is_bot: bool,
+    pub is_active: bool,
+    pub is_tls: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +74,9 @@ pub struct TransferSnapshot {
 pub struct HubSnapshot {
     pub url: String,
     pub name: String,
+    pub topic: String,
+    pub encoding: String,
+    pub is_tls: bool,
     pub status: String,
     pub connected: bool,
     pub users: Vec<OnlineUser>,
@@ -92,6 +101,8 @@ pub struct EngineSnapshot {
     pub geoip_loaded: bool,
     pub config: AppConfig,
     pub favorites: Vec<FavoriteHub>,
+    pub system_log: Vec<(i64, String)>,
+    pub protocol_log: Vec<(i64, String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,12 +116,24 @@ pub enum EngineEvent {
         hub_url: String,
         name: String,
     },
+    HubTopic {
+        hub_url: String,
+        topic: String,
+    },
+    HubEncoding {
+        hub_url: String,
+        encoding: String,
+    },
     Chat(ChatMessage),
     UsersUpdated {
         hub_url: String,
         users: Vec<OnlineUser>,
     },
     SearchResult(SearchResultItem),
+    ProtocolLog {
+        dir: String,
+        line: String,
+    },
     Log(String),
 }
 
@@ -123,6 +146,8 @@ struct EngineState {
     search_results: Vec<SearchResultItem>,
     filelists: HashMap<String, DirectoryNode>,
     external_ip: String,
+    system_log: Vec<(i64, String)>,
+    protocol_log: Vec<(i64, String, String)>,
 }
 
 #[derive(Clone)]
@@ -189,6 +214,8 @@ impl DcEngine {
             public_hubs: Vec::new(),
             search_results: Vec::new(),
             filelists: HashMap::new(),
+            system_log: vec![(Utc::now().timestamp(), "FrostDC запущен".to_string())],
+            protocol_log: Vec::new(),
         }));
 
         let dht_holder = Arc::new(RwLock::new(None));
@@ -217,23 +244,43 @@ impl DcEngine {
                         connected,
                     }) => {
                         let mut st = st_agg.write();
+                        let is_tls =
+                            hub_url.starts_with("nmdcs://") || hub_url.starts_with("adcs://");
                         let h = st
                             .hubs
                             .entry(hub_url.clone())
                             .or_insert_with(|| HubSnapshot {
-                                url: hub_url,
+                                url: hub_url.clone(),
                                 name: String::new(),
+                                topic: String::new(),
+                                encoding: "AUTO".into(),
+                                is_tls,
                                 status: String::new(),
                                 connected: false,
                                 users: Vec::new(),
                                 messages: Vec::new(),
                             });
-                        h.status = status;
+                        h.status = status.clone();
                         h.connected = connected;
+                        if st.system_log.len() > 500 {
+                            st.system_log.drain(..100);
+                        }
+                        st.system_log
+                            .push((Utc::now().timestamp(), format!("[{hub_url}] {status}")));
                     }
                     Ok(EngineEvent::HubName { hub_url, name }) => {
                         if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
                             h.name = name;
+                        }
+                    }
+                    Ok(EngineEvent::HubTopic { hub_url, topic }) => {
+                        if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
+                            h.topic = topic;
+                        }
+                    }
+                    Ok(EngineEvent::HubEncoding { hub_url, encoding }) => {
+                        if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
+                            h.encoding = encoding;
                         }
                     }
                     Ok(EngineEvent::Chat(msg)) => {
@@ -256,7 +303,20 @@ impl DcEngine {
                             st.search_results.push(item);
                         }
                     }
-                    Ok(EngineEvent::Log(_)) => {}
+                    Ok(EngineEvent::ProtocolLog { dir, line }) => {
+                        let mut st = st_agg.write();
+                        if st.protocol_log.len() > 500 {
+                            st.protocol_log.drain(..100);
+                        }
+                        st.protocol_log.push((Utc::now().timestamp(), dir, line));
+                    }
+                    Ok(EngineEvent::Log(msg)) => {
+                        let mut st = st_agg.write();
+                        if st.system_log.len() > 500 {
+                            st.system_log.drain(..100);
+                        }
+                        st.system_log.push((Utc::now().timestamp(), msg));
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -429,6 +489,8 @@ impl DcEngineHandle {
             geoip_loaded: self.geoip.is_loaded(),
             config: st.config.clone(),
             favorites: st.favorites.hubs.clone(),
+            system_log: st.system_log.clone(),
+            protocol_log: st.protocol_log.clone(),
         }
     }
 
@@ -436,6 +498,15 @@ impl DcEngineHandle {
         &self,
         url: &str,
         failover_urls: Vec<String>,
+    ) -> Result<(), CoreError> {
+        self.connect_hub_with_hints(url, failover_urls, None).await
+    }
+
+    pub async fn connect_hub_with_hints(
+        &self,
+        url: &str,
+        failover_urls: Vec<String>,
+        encoding_hint: Option<String>,
     ) -> Result<(), CoreError> {
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
@@ -449,6 +520,14 @@ impl DcEngineHandle {
             let (_, share_bytes) = self.storage.share_stats().unwrap_or((0, 0));
             let fav = st.favorites.hubs.iter().find(|f| f.address == trimmed);
             let pid = Pid::from_str(&st.config.pid).unwrap_or_else(|_| Pid::generate());
+            let encoding = encoding_hint
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    fav.filter(|f| !f.encoding.is_empty())
+                        .map(|f| f.encoding.clone())
+                })
+                .unwrap_or_else(|| st.config.default_nmdc_encoding.clone());
+            let is_tls = trimmed.starts_with("nmdcs://") || trimmed.starts_with("adcs://");
             let hub_cfg = HubConfig {
                 url: trimmed.clone(),
                 failover_urls,
@@ -464,10 +543,7 @@ impl DcEngineHandle {
                 email: st.config.email.clone(),
                 share_bytes,
                 slots: st.config.slots,
-                encoding: fav
-                    .filter(|f| !f.encoding.is_empty())
-                    .map(|f| f.encoding.clone())
-                    .unwrap_or_else(|| st.config.default_nmdc_encoding.clone()),
+                encoding: encoding.clone(),
                 pid,
                 max_line_bytes: st.config.max_queued_protocol_bytes,
                 allow_private_peers: st.config.allow_private_peers,
@@ -477,7 +553,10 @@ impl DcEngineHandle {
                 .or_insert_with(|| HubSnapshot {
                     url: trimmed.clone(),
                     name: trimmed.clone(),
-                    status: "Starting...".into(),
+                    topic: String::new(),
+                    encoding,
+                    is_tls,
+                    status: "Подключение...".into(),
                     connected: false,
                     users: Vec::new(),
                     messages: Vec::new(),
@@ -505,6 +584,52 @@ impl DcEngineHandle {
         );
         self.state.write().hub_txs.insert(trimmed, tx);
         Ok(())
+    }
+
+    pub async fn set_hub_encoding(&self, hub_url: &str, encoding: &str) {
+        let tx = self.state.read().hub_txs.get(hub_url).cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(HubCommand::SetEncoding(encoding.to_string())).await;
+        }
+    }
+
+    pub async fn run_connectivity_detection(&self) -> Vec<String> {
+        let cfg = self.state.read().config.clone();
+        let mut lines = Vec::new();
+        lines.push("Запуск автоопределения сети IPv4/IPv6...".to_string());
+        let upnp = map_upnp_ports(cfg.tcp_port, cfg.tls_port, cfg.udp_port, cfg.dht_port).await;
+        if let Some(ip) = upnp.external_ip {
+            lines.push(format!("IPv4 UPnP внешний адрес: {ip}"));
+            self.state.write().external_ip = ip.to_string();
+        }
+        if !upnp.mapped_ports.is_empty() {
+            let summary: Vec<String> = upnp
+                .mapped_ports
+                .iter()
+                .map(|(k, p)| format!("{k}: {p}"))
+                .collect();
+            lines.push(format!(
+                "IPv4: успешно создан маппинг портов ({})",
+                summary.join(", ")
+            ));
+        }
+        for err in upnp.errors {
+            lines.push(format!("UPnP: {err}"));
+        }
+        if let Some(ip4) = discover_external_ip(&cfg.external_ip_v4_urls).await {
+            lines.push(format!("HTTPS проверка IPv4: {ip4}"));
+            self.state.write().external_ip = ip4.to_string();
+        }
+        if let Some(ip6) = discover_external_ip(&cfg.external_ip_v6_urls).await {
+            lines.push(format!("HTTPS проверка IPv6: {ip6}"));
+        } else {
+            lines.push("IPv6: публичный адрес не обнаружен (отключено)".to_string());
+        }
+        let mut st = self.state.write();
+        for l in &lines {
+            st.system_log.push((Utc::now().timestamp(), l.clone()));
+        }
+        lines
     }
 
     pub async fn disconnect_hub(&self, url: &str) {
@@ -671,6 +796,27 @@ impl DcEngineHandle {
         }
         st.favorites.save(&self.paths.favorites_file)?;
         Ok(())
+    }
+
+    pub fn update_favorite_hubs(&self, hubs: Vec<FavoriteHub>) -> Result<(), CoreError> {
+        let mut st = self.state.write();
+        st.favorites.hubs = hubs;
+        st.favorites.save(&self.paths.favorites_file)?;
+        Ok(())
+    }
+
+    pub fn remove_favorite_hub(&self, address: &str) -> Result<(), CoreError> {
+        let mut st = self.state.write();
+        st.favorites.hubs.retain(|h| h.address != address);
+        st.favorites.save(&self.paths.favorites_file)?;
+        Ok(())
+    }
+
+    pub async fn refresh_single_hublist(&self, url: &str) -> Result<usize, String> {
+        let entries = crate::hublist::fetch_single_hublist(url).await?;
+        let count = entries.len();
+        self.state.write().public_hubs = entries;
+        Ok(count)
     }
 
     pub fn save_config(&self, config: AppConfig) -> Result<(), CoreError> {

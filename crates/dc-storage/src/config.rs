@@ -1,20 +1,21 @@
-//! Strongly-typed TOML configuration with refreshed 2026 default network URLs.
+//! Strongly-typed TOML configuration with refreshed JSON/XML hublists,
+//! AUTO NMDC UTF-8/CP1251 encoding, and full 16-page settings schema.
 
 use crate::StorageError;
 use dc_proto::Pid;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Refreshed, live-verified public DC hublists (NMDC / ADC / ADCS).
+/// Refreshed, live-verified public DC hublists (JSON first for rich metadata, TLS URLs, and encoding).
 pub const DEFAULT_HUBLIST_SERVERS: &[&str] = &[
+    "https://www.te-home.net/?do=hublist&get=hublist.json.bz2",
+    "https://dchublist.biz/?do=hublist&get=hublist.json.bz2",
     "https://dchublist.org/hublist.xml.bz2",
     "https://dchublist.org/adchublist.xml.bz2",
     "https://dcnf.github.io/Hublist/hublist.xml.bz2",
-    "https://www.te-home.net/?do=hublist&get=hublist.xml.bz2",
     "https://hublist.pwiam.com/hublist.xml.bz2",
     "https://hublist.eu/hublist.xml.bz2",
     "https://dchublist.ru/hublist.xml.bz2",
-    "https://dchublist.biz/?do=hublist&get=hublist.xml.bz2",
 ];
 
 /// Refreshed, live-verified StrongDC++ DHT HTTP bootstrap endpoints.
@@ -47,11 +48,17 @@ pub enum IncomingMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    // Identity
+    pub config_version: u32,
+
+    // Personal info
     pub nick: String,
+    pub alt_nick: String,
     pub description: String,
     pub email: String,
     pub upload_speed: String,
+    pub line_speed_mbps: String,
+    pub away_message: String,
+    pub away_enabled: bool,
     pub pid: String,
     pub default_nmdc_encoding: String,
 
@@ -59,7 +66,8 @@ pub struct AppConfig {
     pub download_dir: String,
     pub incomplete_dir: String,
 
-    // Network & ports
+    // Connectivity & ports
+    pub auto_detect_connection: bool,
     pub incoming_mode: IncomingMode,
     pub tcp_port: u16,
     pub udp_port: u16,
@@ -67,7 +75,9 @@ pub struct AppConfig {
     pub dht_port: u16,
     pub external_ip: String,
     pub external_ip6: String,
+    pub no_ip_override: bool,
     pub bind_address: String,
+    pub http_proxy: String,
     pub use_tls: bool,
     pub require_tls: bool,
     pub allow_private_peers: bool,
@@ -79,7 +89,7 @@ pub struct AppConfig {
     pub socks_user: String,
     pub socks_password: String,
 
-    // Transfers & limits
+    // Transfers & bandwidth limiting
     pub slots: u32,
     pub download_slots: u32,
     pub max_mcn_downloads: u32,
@@ -88,11 +98,35 @@ pub struct AppConfig {
     pub overlap_chunks: bool,
     pub max_download_kibs: u64,
     pub max_upload_kibs: u64,
+    pub throttle_enabled: bool,
+    pub alt_download_kibs: u64,
+    pub alt_upload_kibs: u64,
+    pub schedule_enabled: bool,
+    pub schedule_start_hour: u8,
+    pub schedule_end_hour: u8,
+    pub minislot_size_kib: u32,
+    pub autoslot_speed_kibs: u32,
+
+    // Downloads & Queue
+    pub dont_dl_already_shared: bool,
+    pub keep_filelists: bool,
+    pub segmented_downloads: bool,
+    pub auto_search_alt: bool,
+    pub auto_search_interval_sec: u32,
+    pub autodrop_enabled: bool,
+    pub autodrop_speed_bps: u64,
+    pub sfv_check: bool,
 
     // Share & hasher
     pub hash_threads: usize,
     pub hash_max_mibs: u64,
     pub watch_share: bool,
+    pub auto_refresh_on_start: bool,
+    pub refresh_interval_min: u32,
+    pub share_hidden: bool,
+    pub share_zero_byte: bool,
+    pub min_share_file_bytes: u64,
+    pub max_share_file_bytes: u64,
     pub skiplist: Vec<String>,
 
     // DHT & GeoIP & Hublists
@@ -105,26 +139,62 @@ pub struct AppConfig {
     pub external_ip_v4_urls: Vec<String>,
     pub external_ip_v6_urls: Vec<String>,
 
-    // Hardening limits (inspired by DC++ Experimental)
+    // Appearance, Chat & Windows
+    pub dark_theme: bool,
+    pub theme_mode: String, // "dark" | "light" | "classic"
+    pub ui_scale: f32,
+    pub chat_font_size: f32,
+    pub timestamp_format: String,
+    pub show_timestamps: bool,
+    pub show_joins: bool,
+    pub ignore_hub_pms: bool,
+    pub ignore_bot_pms: bool,
+    pub highlight_mentions: bool,
+    pub highlight_keywords: String,
+    pub show_country_in_chat: bool,
+    pub show_ip_in_chat: bool,
+    pub show_bottom_transfers: bool,
+    pub confirm_hub_close: bool,
+    pub open_system_log_on_start: bool,
+    pub open_favorites_on_start: bool,
+    pub max_chat_lines: usize,
+
+    // History & Logging
+    pub log_main_chat: bool,
+    pub log_pm: bool,
+    pub log_downloads: bool,
+    pub log_uploads: bool,
+    pub log_system: bool,
+    pub history_lines_on_open: usize,
+
+    // Advanced & Hardening
+    pub enable_sudp: bool,
+    pub enable_hbri: bool,
+    pub enable_ccpm: bool,
+    pub reconnect_delay_sec: u32,
     pub max_queued_protocol_bytes: usize,
     pub max_concurrent_connections: usize,
     pub max_udp_packet_bytes: usize,
-
-    // UI
-    pub dark_theme: bool,
+    pub ip_filter_rules: Vec<(String, String)>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: 2,
             nick: "FrostDCUser".to_string(),
+            alt_nick: "FrostDCUser_".to_string(),
             description: "FrostDC".to_string(),
             email: String::new(),
             upload_speed: "100".to_string(),
+            line_speed_mbps: "100".to_string(),
+            away_message: "Отошёл. Оставьте сообщение, отвечу позже.".to_string(),
+            away_enabled: false,
             pid: Pid::generate().to_base32(),
-            default_nmdc_encoding: "UTF-8".to_string(),
+            default_nmdc_encoding: "AUTO".to_string(),
             download_dir: String::new(),
             incomplete_dir: String::new(),
+            auto_detect_connection: true,
             incoming_mode: IncomingMode::Upnp,
             tcp_port: 3000,
             udp_port: 3000,
@@ -132,7 +202,9 @@ impl Default for AppConfig {
             dht_port: 6250,
             external_ip: String::new(),
             external_ip6: String::new(),
+            no_ip_override: false,
             bind_address: "0.0.0.0".to_string(),
+            http_proxy: String::new(),
             use_tls: true,
             require_tls: false,
             allow_private_peers: false,
@@ -149,9 +221,31 @@ impl Default for AppConfig {
             overlap_chunks: true,
             max_download_kibs: 0,
             max_upload_kibs: 0,
-            hash_threads: 0, // 0 = auto (rayon default)
+            throttle_enabled: false,
+            alt_download_kibs: 0,
+            alt_upload_kibs: 0,
+            schedule_enabled: false,
+            schedule_start_hour: 9,
+            schedule_end_hour: 23,
+            minislot_size_kib: 64,
+            autoslot_speed_kibs: 0,
+            dont_dl_already_shared: false,
+            keep_filelists: false,
+            segmented_downloads: true,
+            auto_search_alt: true,
+            auto_search_interval_sec: 120,
+            autodrop_enabled: true,
+            autodrop_speed_bps: 1024,
+            sfv_check: true,
+            hash_threads: 0,
             hash_max_mibs: 0,
             watch_share: true,
+            auto_refresh_on_start: true,
+            refresh_interval_min: 60,
+            share_hidden: false,
+            share_zero_byte: false,
+            min_share_file_bytes: 0,
+            max_share_file_bytes: 0,
             skiplist: vec![
                 "*.~*".into(),
                 "*.*~".into(),
@@ -178,10 +272,38 @@ impl Default for AppConfig {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            dark_theme: true,
+            theme_mode: "dark".to_string(),
+            ui_scale: 1.0,
+            chat_font_size: 13.5,
+            timestamp_format: "%H:%M:%S".to_string(),
+            show_timestamps: true,
+            show_joins: false,
+            ignore_hub_pms: false,
+            ignore_bot_pms: false,
+            highlight_mentions: true,
+            highlight_keywords: String::new(),
+            show_country_in_chat: true,
+            show_ip_in_chat: false,
+            show_bottom_transfers: true,
+            confirm_hub_close: false,
+            open_system_log_on_start: true,
+            open_favorites_on_start: false,
+            max_chat_lines: 2000,
+            log_main_chat: false,
+            log_pm: false,
+            log_downloads: false,
+            log_uploads: false,
+            log_system: true,
+            history_lines_on_open: 25,
+            enable_sudp: true,
+            enable_hbri: true,
+            enable_ccpm: true,
+            reconnect_delay_sec: 15,
             max_queued_protocol_bytes: 16 * 1024 * 1024,
             max_concurrent_connections: 512,
             max_udp_packet_bytes: 8192,
-            dark_theme: true,
+            ip_filter_rules: Vec::new(),
         }
     }
 }
@@ -189,7 +311,29 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load_or_default(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Ok(text) => {
+                let mut cfg: Self = toml::from_str(&text).unwrap_or_default();
+                if cfg.config_version < 2 {
+                    cfg.config_version = 2;
+                    if cfg.default_nmdc_encoding.eq_ignore_ascii_case("UTF-8") {
+                        cfg.default_nmdc_encoding = "AUTO".to_string();
+                    }
+                    // Prepend rich JSON hublist endpoints if missing.
+                    for url in DEFAULT_HUBLIST_SERVERS.iter().take(2).rev() {
+                        if !cfg.hublist_servers.iter().any(|u| u == url) {
+                            cfg.hublist_servers.insert(0, (*url).to_string());
+                        }
+                    }
+                }
+                if cfg.theme_mode.is_empty() {
+                    cfg.theme_mode = if cfg.dark_theme {
+                        "dark".into()
+                    } else {
+                        "light".into()
+                    };
+                }
+                cfg
+            }
             Err(_) => Self::default(),
         }
     }

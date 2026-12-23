@@ -1,4 +1,5 @@
 use crate::app::{ActiveTab, DcApp};
+use crate::icons::ic;
 use crate::theme::format_bytes;
 use dc_core::SearchQuery;
 use egui_extras::{Column, TableBuilder};
@@ -10,7 +11,9 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                 .hint_text("Поисковый запрос или TTH (39 символов)...")
                 .desired_width(300.0),
         );
-        let run_search = ui.button("🔍 Найти").clicked()
+        let run_search = ui
+            .button(format!("{} Найти", ic::MAGNIFYING_GLASS))
+            .clicked()
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
         if run_search && !app.search_input.trim().is_empty() {
             let q = app.search_input.trim().to_string();
@@ -107,7 +110,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                         if ui.small_button("Скачать").clicked() {
                             let _ = app.engine.add_queue_item(tth, &r.file_name, r.size);
                             app.status_banner = format!("В очереди: {}", r.file_name);
-                            app.active_tab = ActiveTab::Transfers;
+                            app.active_tab = ActiveTab::Queue;
                         }
                     }
                 });
