@@ -1,0 +1,22 @@
+[package]
+name = "dc-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JSON-RPC 2.0 and WebSocket API server for headless Direct Connect daemon"
+
+[dependencies]
+axum.workspace = true
+dc-core.workspace = true
+dc-proto.workspace = true
+dc-storage.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

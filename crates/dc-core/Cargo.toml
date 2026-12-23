@@ -1,0 +1,38 @@
+[package]
+name = "dc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Async Tokio Direct Connect engine: NMDC/ADC hubs, transfers (TLS/ZST1/MCN1/PFSR), DHT, GeoIP, hublists, UPnP"
+
+[dependencies]
+bzip2.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dc-proto.workspace = true
+dc-storage.workspace = true
+flate2.workspace = true
+futures.workspace = true
+igd-next.workspace = true
+maxminddb.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+zstd.workspace = true
+quick-xml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "frostdcd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FrostDC headless Direct Connect daemon, CLI controller, TTH calculator and XML migrator"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+dc-core.workspace = true
+dc-proto.workspace = true
+dc-rpc.workspace = true
+dc-storage.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

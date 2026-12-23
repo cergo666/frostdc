@@ -1,0 +1,1035 @@
+//! Async P2P transfer engine supporting ADC/ADCS (`CGET`/`CSND`) and NMDC (`$ADCGET`/`$ADCSND`)
+//! with `ZST1` (Zstandard), `ZLIG`/`ZL1` (zlib), `TTHL` Merkle leaf verification,
+//! `SegmentCoordinator` multi-block downloads, `.xml.zst`/`.xml.bz2` filelists, and bandwidth throttling.
+
+use crate::engine::TransferSnapshot;
+use crate::ipfilter::IpFilter;
+use crate::segments::SegmentCoordinator;
+use crate::tls::TlsMaterial;
+use crate::CoreError;
+use chrono::Utc;
+use dc_proto::{
+    is_extended_lock, lock_to_key, AdcCommand, AdcMessage, AdcType, Cid, NmdcCommand, NmdcEncoding,
+    TigerTree,
+};
+use dc_storage::{
+    DirectoryNode, FileEntry, FileListFormat, FinishedTransfer, QueueItemRecord, ShareIndexer,
+    Storage,
+};
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{debug, warn};
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferCompression {
+    None,
+    Zlib,
+    Zstd,
+}
+
+impl TransferCompression {
+    pub fn flag_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Zlib => Some("ZL1"),
+            Self::Zstd => Some("ZS1"),
+        }
+    }
+
+    pub fn from_adc_flag(flag: &str) -> Self {
+        match flag {
+            "ZS1" | "ZST1" => Self::Zstd,
+            "ZL1" | "ZLIG" => Self::Zlib,
+            _ => Self::None,
+        }
+    }
+
+    pub fn compress(self, data: &[u8]) -> Result<Vec<u8>, CoreError> {
+        match self {
+            Self::None => Ok(data.to_vec()),
+            Self::Zlib => {
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+                enc.write_all(data)?;
+                Ok(enc.finish()?)
+            }
+            Self::Zstd => Ok(zstd::encode_all(Cursor::new(data), 1)?),
+        }
+    }
+
+    pub fn decompress(self, data: &[u8]) -> Result<Vec<u8>, CoreError> {
+        match self {
+            Self::None => Ok(data.to_vec()),
+            Self::Zlib => {
+                let mut dec = ZlibDecoder::new(data);
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out)?;
+                Ok(out)
+            }
+            Self::Zstd => Ok(zstd::decode_all(Cursor::new(data))?),
+        }
+    }
+}
+
+/// Simple token-bucket rate limiter (0 KiB/s = unlimited).
+#[derive(Clone)]
+pub struct BandwidthLimiter {
+    bytes_per_sec: u64,
+    state: Arc<AsyncMutex<(f64, Instant)>>,
+}
+
+impl BandwidthLimiter {
+    pub fn new(kibs_per_sec: u64) -> Self {
+        let bps = kibs_per_sec.saturating_mul(1024);
+        Self {
+            bytes_per_sec: bps,
+            state: Arc::new(AsyncMutex::new((bps as f64, Instant::now()))),
+        }
+    }
+
+    pub async fn consume(&self, bytes: usize) {
+        if self.bytes_per_sec == 0 || bytes == 0 {
+            return;
+        }
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        let elapsed = now.duration_since(st.1).as_secs_f64();
+        st.1 = now;
+        let cap = (self.bytes_per_sec as f64).max(bytes as f64);
+        st.0 = (st.0 + elapsed * self.bytes_per_sec as f64).min(cap);
+        if st.0 < bytes as f64 {
+            let wait_secs = (bytes as f64 - st.0) / self.bytes_per_sec as f64;
+            st.0 = 0.0;
+            drop(st);
+            tokio::time::sleep(Duration::from_secs_f64(wait_secs.min(2.0))).await;
+        } else {
+            st.0 -= bytes as f64;
+        }
+    }
+}
+
+/// Shared state for the async P2P transfer server and client.
+#[derive(Clone)]
+pub struct TransferManager {
+    my_cid: Cid,
+    nick: String,
+    storage: Storage,
+    indexer: Arc<ShareIndexer>,
+    tls: TlsMaterial,
+    ip_filter: Arc<RwLock<IpFilter>>,
+    max_connections: usize,
+    active_connections: Arc<AtomicUsize>,
+    transfers: Arc<RwLock<HashMap<String, TransferSnapshot>>>,
+    filelists_dir: PathBuf,
+    dl_limiter: BandwidthLimiter,
+    ul_limiter: BandwidthLimiter,
+    pub tcp_port: Arc<RwLock<u16>>,
+    pub tls_port: Arc<RwLock<u16>>,
+}
+
+pub struct TransferConfig {
+    pub my_cid: Cid,
+    pub nick: String,
+    pub storage: Storage,
+    pub indexer: Arc<ShareIndexer>,
+    pub tls: TlsMaterial,
+    pub ip_filter: Arc<RwLock<IpFilter>>,
+    pub filelists_dir: PathBuf,
+    pub tcp_port: u16,
+    pub tls_port: u16,
+    pub max_connections: usize,
+    pub max_download_kibs: u64,
+    pub max_upload_kibs: u64,
+}
+
+impl TransferManager {
+    pub fn new(cfg: TransferConfig) -> Self {
+        Self {
+            my_cid: cfg.my_cid,
+            nick: cfg.nick,
+            storage: cfg.storage,
+            indexer: cfg.indexer,
+            tls: cfg.tls,
+            ip_filter: cfg.ip_filter,
+            max_connections: cfg.max_connections.max(16),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            transfers: Arc::new(RwLock::new(HashMap::new())),
+            filelists_dir: cfg.filelists_dir,
+            dl_limiter: BandwidthLimiter::new(cfg.max_download_kibs),
+            ul_limiter: BandwidthLimiter::new(cfg.max_upload_kibs),
+            tcp_port: Arc::new(RwLock::new(cfg.tcp_port)),
+            tls_port: Arc::new(RwLock::new(cfg.tls_port)),
+        }
+    }
+
+    pub fn active_snapshots(&self) -> Vec<TransferSnapshot> {
+        self.transfers.read().values().cloned().collect()
+    }
+
+    /// Starts TCP and TLS peer transfer listeners on the configured ports (best-effort; skips if bind fails).
+    pub async fn start_listeners(&self, bind_addr: &str) -> (Option<u16>, Option<u16>) {
+        let tcp_p = *self.tcp_port.read();
+        let tcp_bound = self.spawn_listener(bind_addr, tcp_p, false).await;
+        if let Some(p) = tcp_bound {
+            *self.tcp_port.write() = p;
+        }
+        let tls_p = *self.tls_port.read();
+        let tls_bound = self.spawn_listener(bind_addr, tls_p, true).await;
+        if let Some(p) = tls_bound {
+            *self.tls_port.write() = p;
+        }
+        (tcp_bound, tls_bound)
+    }
+
+    async fn spawn_listener(&self, bind_addr: &str, port: u16, use_tls: bool) -> Option<u16> {
+        let addr = format!("{bind_addr}:{port}");
+        let listener = match TcpListener::bind(&addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(
+                    "P2P {} listener failed to bind {addr}: {e}",
+                    if use_tls { "TLS" } else { "TCP" }
+                );
+                return None;
+            }
+        };
+        let actual_port = listener.local_addr().ok()?.port();
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else {
+                    continue;
+                };
+                if mgr.ip_filter.read().is_blocked(peer_addr.ip()) {
+                    continue;
+                }
+                if mgr.active_connections.load(Ordering::Relaxed) >= mgr.max_connections {
+                    continue;
+                }
+                let mgr_conn = mgr.clone();
+                tokio::spawn(async move {
+                    mgr_conn.active_connections.fetch_add(1, Ordering::Relaxed);
+                    let res = if use_tls {
+                        match mgr_conn.tls.acceptor().accept(stream).await {
+                            Ok(tls_stream) => {
+                                mgr_conn
+                                    .handle_incoming_stream(tls_stream, peer_addr, true)
+                                    .await
+                            }
+                            Err(e) => Err(CoreError::Tls(e.to_string())),
+                        }
+                    } else {
+                        mgr_conn
+                            .handle_incoming_stream(stream, peer_addr, false)
+                            .await
+                    };
+                    if let Err(e) = res {
+                        debug!("Incoming peer {peer_addr} ended: {e}");
+                    }
+                    mgr_conn.active_connections.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        });
+        Some(actual_port)
+    }
+
+    async fn handle_incoming_stream<S>(
+        &self,
+        mut stream: S,
+        peer_addr: SocketAddr,
+        is_tls: bool,
+    ) -> Result<(), CoreError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let first_line = read_line_delimited(&mut stream, b'\n', MAX_HEADER_BYTES).await;
+        match first_line {
+            Ok(line) if line.starts_with("CSUP ") => {
+                self.serve_adc_peer(&mut stream, &line, peer_addr, is_tls)
+                    .await
+            }
+            Ok(line) if line.starts_with("$MyNick ") => {
+                self.serve_nmdc_peer(&mut stream, &line, peer_addr).await
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Serves an incoming ADC/ADCS peer connection (`CGET tthl`, `CGET file TTH/...`, `CGET file files.xml.*`).
+    async fn serve_adc_peer<S>(
+        &self,
+        stream: &mut S,
+        first_csup: &str,
+        peer_addr: SocketAddr,
+        is_tls: bool,
+    ) -> Result<(), CoreError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let peer_supports_zstd = first_csup.contains("ADZST1");
+        stream
+            .write_all(b"CSUP ADBAS0 ADBASE ADTIGR ADZLIF ADZST1 ADMCN1\n")
+            .await?;
+        let mut inf = AdcMessage::new(AdcType::Client, AdcCommand::Inf);
+        inf.add_named("ID", &self.my_cid.to_base32());
+        inf.add_named("NI", &self.nick);
+        stream.write_all(inf.to_wire().as_bytes()).await?;
+
+        let mut peer_nick = peer_addr.to_string();
+
+        loop {
+            let line = match read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await {
+                Ok(l) => l,
+                Err(_) => return Ok(()),
+            };
+            let Ok(msg) = AdcMessage::parse(&line) else {
+                continue;
+            };
+            match msg.command {
+                AdcCommand::Inf => {
+                    if let Some(ni) = msg.get_named("NI") {
+                        peer_nick = ni.to_string();
+                    }
+                }
+                AdcCommand::Get => {
+                    let kind = msg.params.first().map(|s| s.as_str()).unwrap_or("");
+                    let ident = msg.params.get(1).map(|s| s.as_str()).unwrap_or("");
+                    let start = msg
+                        .params
+                        .get(2)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let req_bytes = msg
+                        .params
+                        .get(3)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(-1);
+                    let compression = if msg.params.iter().any(|p| p == "ZS1" || p == "ZST1")
+                        && peer_supports_zstd
+                    {
+                        TransferCompression::Zstd
+                    } else if msg.params.iter().any(|p| p == "ZL1" || p == "ZLIG") {
+                        TransferCompression::Zlib
+                    } else {
+                        TransferCompression::None
+                    };
+
+                    if !self
+                        .handle_get_request(
+                            stream,
+                            kind,
+                            ident,
+                            start,
+                            req_bytes,
+                            compression,
+                            &peer_nick,
+                            is_tls,
+                            false,
+                        )
+                        .await?
+                    {
+                        // Compressed transfer or fatal error closes stream cleanly.
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Minimal NMDC peer transfer server (`$MyNick` / `$Lock` / `$Direction` / `$ADCGET`).
+    async fn serve_nmdc_peer<S>(
+        &self,
+        stream: &mut S,
+        first_mynick: &str,
+        peer_addr: SocketAddr,
+    ) -> Result<(), CoreError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let peer_nick = first_mynick
+            .trim_start_matches("$MyNick ")
+            .trim_end_matches('|')
+            .to_string();
+        let lock = b"EXTENDEDPROTOCOLABCABCABCABCABCABC";
+        let my_hdr = format!(
+            "$MyNick {}|$Lock {} Pk=FrostDC|",
+            self.nick,
+            String::from_utf8_lossy(lock)
+        );
+        stream.write_all(my_hdr.as_bytes()).await?;
+
+        let enc = NmdcEncoding::utf8();
+        loop {
+            let Ok(line) = read_line_delimited(stream, b'|', MAX_HEADER_BYTES).await else {
+                return Ok(());
+            };
+            match NmdcCommand::parse_bytes(line.as_bytes(), &enc) {
+                NmdcCommand::Lock {
+                    lock: peer_lock, ..
+                } => {
+                    if is_extended_lock(&peer_lock) {
+                        stream
+                            .write_all(b"$Supports MiniSlots XmlBZList ADCGet TTHL TTHF ZLIG ZST1|")
+                            .await?;
+                    }
+                    stream.write_all(b"$Direction Upload 12345|").await?;
+                    let key = lock_to_key(&peer_lock);
+                    let mut out = b"$Key ".to_vec();
+                    out.extend_from_slice(&key);
+                    out.push(b'|');
+                    stream.write_all(&out).await?;
+                }
+                NmdcCommand::AdcGet {
+                    kind,
+                    identifier,
+                    start,
+                    bytes,
+                    zlib,
+                } => {
+                    let comp = if zlib {
+                        TransferCompression::Zlib
+                    } else {
+                        TransferCompression::None
+                    };
+                    let _ = peer_addr;
+                    self.handle_get_request(
+                        stream,
+                        &kind,
+                        &identifier,
+                        start,
+                        bytes,
+                        comp,
+                        &peer_nick,
+                        false,
+                        true,
+                    )
+                    .await?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_get_request<S>(
+        &self,
+        stream: &mut S,
+        kind: &str,
+        ident: &str,
+        start: u64,
+        req_bytes: i64,
+        compression: TransferCompression,
+        peer_nick: &str,
+        is_tls: bool,
+        is_nmdc: bool,
+    ) -> Result<bool, CoreError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        match kind {
+            "tthl" => {
+                let tth = ident.strip_prefix("TTH/").unwrap_or(ident);
+                let leaves = self.lookup_leaves(tth);
+                match leaves {
+                    Some(bytes) => {
+                        let hdr = if is_nmdc {
+                            format!("$ADCSND tthl TTH/{tth} 0 {}|", bytes.len())
+                        } else {
+                            format!("CSND tthl TTH/{tth} 0 {}\n", bytes.len())
+                        };
+                        stream.write_all(hdr.as_bytes()).await?;
+                        stream.write_all(&bytes).await?;
+                        stream.flush().await?;
+                        Ok(true)
+                    }
+                    None => {
+                        send_not_found(stream, is_nmdc).await?;
+                        Ok(true)
+                    }
+                }
+            }
+            "file" if ident.starts_with("files.xml") => {
+                let fmt = FileListFormat::from_extension(ident);
+                let tree = build_own_filelist(&self.storage)?;
+                let encoded = tree.encode(&self.my_cid.to_base32(), fmt)?;
+                let hdr = if is_nmdc {
+                    format!("$ADCSND file {ident} 0 {}|", encoded.len())
+                } else {
+                    format!("CSND file {ident} 0 {}\n", encoded.len())
+                };
+                stream.write_all(hdr.as_bytes()).await?;
+                self.ul_limiter.consume(encoded.len()).await;
+                stream.write_all(&encoded).await?;
+                stream.flush().await?;
+                Ok(true)
+            }
+            "file" => {
+                let tth = ident.strip_prefix("TTH/").unwrap_or(ident);
+                let Some((real_path, file_size)) = self.lookup_file_path(tth) else {
+                    send_not_found(stream, is_nmdc).await?;
+                    return Ok(true);
+                };
+                let avail = file_size.saturating_sub(start);
+                let to_send = if req_bytes < 0 {
+                    avail
+                } else {
+                    (req_bytes as u64).min(avail)
+                };
+                let mut file = std::fs::File::open(&real_path)?;
+                file.seek(SeekFrom::Start(start))?;
+                let mut plain = vec![0u8; to_send as usize];
+                file.read_exact(&mut plain)?;
+
+                let (payload, flag_opt) = match compression {
+                    TransferCompression::None => (plain, None),
+                    c => {
+                        let comp = c.compress(&plain)?;
+                        (comp, c.flag_name())
+                    }
+                };
+
+                // Framing convention: for compressed streams we include the compressed byte length
+                // as `CL<len>` in ADC so persistent connections stay cleanly framed and never hang.
+                let hdr = if is_nmdc {
+                    match flag_opt {
+                        Some(fl) => format!("$ADCSND file TTH/{tth} {start} {to_send} {fl}|"),
+                        None => format!("$ADCSND file TTH/{tth} {start} {to_send}|"),
+                    }
+                } else {
+                    match flag_opt {
+                        Some(fl) => format!(
+                            "CSND file TTH/{tth} {start} {to_send} {fl} CL{}\n",
+                            payload.len()
+                        ),
+                        None => format!("CSND file TTH/{tth} {start} {to_send}\n"),
+                    }
+                };
+
+                let key = format!("UL:{tth}:{peer_nick}");
+                let file_name = real_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| tth.to_string());
+                let flags = format_flags(is_tls, compression, true);
+                self.transfers.write().insert(
+                    key.clone(),
+                    TransferSnapshot {
+                        tth: tth.to_string(),
+                        file_name: file_name.clone(),
+                        peer_nick: peer_nick.to_string(),
+                        direction: "upload".into(),
+                        size: to_send,
+                        done_bytes: 0,
+                        speed_bps: 0,
+                        segments: 1,
+                        flags,
+                    },
+                );
+
+                let started = Instant::now();
+                stream.write_all(hdr.as_bytes()).await?;
+                self.ul_limiter.consume(payload.len()).await;
+                stream.write_all(&payload).await?;
+                stream.flush().await?;
+
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                if let Some(snap) = self.transfers.write().get_mut(&key) {
+                    snap.done_bytes = to_send;
+                    snap.speed_bps = (payload.len() as f64 / elapsed) as u64;
+                }
+                self.transfers.write().remove(&key);
+                if start + to_send >= file_size {
+                    let _ = self.storage.record_finished_transfer(&FinishedTransfer {
+                        id: 0,
+                        direction: "upload".into(),
+                        tth: Some(tth.to_string()),
+                        path: real_path.to_string_lossy().into_owned(),
+                        size: file_size,
+                        peer_nick: Some(peer_nick.to_string()),
+                        hub_url: None,
+                        finished_at: Utc::now().timestamp(),
+                    });
+                }
+                Ok(true)
+            }
+            _ => {
+                send_not_found(stream, is_nmdc).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn lookup_leaves(&self, tth: &str) -> Option<Vec<u8>> {
+        if let Ok(recs) = self.storage.lookup_by_tth(tth) {
+            if let Some(rec) = recs.into_iter().next() {
+                if !rec.leaves.is_empty() {
+                    return Some(rec.leaves);
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_file_path(&self, tth: &str) -> Option<(PathBuf, u64)> {
+        if let Some(tmp) = self.indexer.get_temp_share(tth) {
+            if tmp.real_path.exists() {
+                return Some((tmp.real_path, tmp.size));
+            }
+        }
+        if let Ok(recs) = self.storage.lookup_by_tth(tth) {
+            for rec in recs {
+                let p = PathBuf::from(&rec.path);
+                if p.exists() {
+                    return Some((p, rec.size));
+                }
+            }
+        }
+        None
+    }
+
+    /// Connects to an ADC/ADCS peer and downloads its filelist (`.xml.zst` with `.xml.bz2` fallback).
+    pub async fn download_filelist_from_adc_peer(
+        &self,
+        addr: SocketAddr,
+        use_tls: bool,
+        expected_keyprint: Option<String>,
+        peer_label: &str,
+    ) -> Result<DirectoryNode, CoreError> {
+        let tcp = TcpStream::connect(addr).await?;
+        if use_tls {
+            let connector = self.tls.connector(expected_keyprint)?;
+            let sni = rustls::pki_types::ServerName::try_from("localhost".to_string())
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            let mut tls_stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.fetch_filelist_adc(&mut tls_stream, peer_label).await
+        } else {
+            let mut tcp = tcp;
+            self.fetch_filelist_adc(&mut tcp, peer_label).await
+        }
+    }
+
+    async fn fetch_filelist_adc<S>(
+        &self,
+        stream: &mut S,
+        peer_label: &str,
+    ) -> Result<DirectoryNode, CoreError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.adc_client_handshake(stream).await?;
+        for (name, fmt) in [
+            ("files.xml.zst", FileListFormat::Zstd),
+            ("files.xml.bz2", FileListFormat::Bz2),
+        ] {
+            let req = format!("CGET file {name} 0 -1\n");
+            stream.write_all(req.as_bytes()).await?;
+            let hdr = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+            let msg = AdcMessage::parse(&hdr)?;
+            if msg.command == AdcCommand::Snd {
+                let len = msg
+                    .params
+                    .get(3)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut data = vec![0u8; len];
+                stream.read_exact(&mut data).await?;
+                self.dl_limiter.consume(len).await;
+                let tree = DirectoryNode::decode(&data, fmt)?;
+                let _ = std::fs::create_dir_all(&self.filelists_dir);
+                let safe_name: String = peer_label
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let ext = if fmt == FileListFormat::Zstd {
+                    "zst"
+                } else {
+                    "bz2"
+                };
+                let _ = std::fs::write(
+                    self.filelists_dir.join(format!("{safe_name}.xml.{ext}")),
+                    &data,
+                );
+                return Ok(tree);
+            }
+        }
+        Err(CoreError::Transfer("peer refused filelist request".into()))
+    }
+
+    /// Downloads a queued file from an ADC/ADCS peer using `TTHL` leaf verification,
+    /// `SegmentCoordinator`, and optional `ZST1` (`ZS1`) compression.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_from_adc_peer(
+        &self,
+        addr: SocketAddr,
+        use_tls: bool,
+        expected_keyprint: Option<String>,
+        tth: &str,
+        file_size: u64,
+        target_path: &Path,
+        temp_path: &Path,
+        peer_nick: &str,
+        prefer_zstd: bool,
+    ) -> Result<(), CoreError> {
+        let tcp = TcpStream::connect(addr).await?;
+        if use_tls {
+            let connector = self.tls.connector(expected_keyprint)?;
+            let sni = rustls::pki_types::ServerName::try_from("localhost".to_string())
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            let mut tls_stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.fetch_file_adc(
+                &mut tls_stream,
+                tth,
+                file_size,
+                target_path,
+                temp_path,
+                peer_nick,
+                true,
+                prefer_zstd,
+            )
+            .await
+        } else {
+            let mut tcp = tcp;
+            self.fetch_file_adc(
+                &mut tcp,
+                tth,
+                file_size,
+                target_path,
+                temp_path,
+                peer_nick,
+                false,
+                prefer_zstd,
+            )
+            .await
+        }
+    }
+
+    async fn adc_client_handshake<S>(&self, stream: &mut S) -> Result<bool, CoreError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        stream
+            .write_all(b"CSUP ADBAS0 ADBASE ADTIGR ADZLIF ADZST1 ADMCN1\n")
+            .await?;
+        let mut inf = AdcMessage::new(AdcType::Client, AdcCommand::Inf);
+        inf.add_named("ID", &self.my_cid.to_base32());
+        inf.add_named("NI", &self.nick);
+        stream.write_all(inf.to_wire().as_bytes()).await?;
+
+        let mut peer_zstd = false;
+        let mut got_inf = false;
+        for _ in 0..4 {
+            let line = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+            if let Ok(msg) = AdcMessage::parse(&line) {
+                match msg.command {
+                    AdcCommand::Sup => {
+                        peer_zstd = line.contains("ADZST1");
+                    }
+                    AdcCommand::Inf => {
+                        got_inf = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !got_inf {
+            return Err(CoreError::Transfer("incomplete ADC peer handshake".into()));
+        }
+        Ok(peer_zstd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_file_adc<S>(
+        &self,
+        stream: &mut S,
+        tth: &str,
+        file_size: u64,
+        target_path: &Path,
+        temp_path: &Path,
+        peer_nick: &str,
+        is_tls: bool,
+        prefer_zstd: bool,
+    ) -> Result<(), CoreError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let peer_zstd = self.adc_client_handshake(stream).await?;
+        let compression = if prefer_zstd && peer_zstd {
+            TransferCompression::Zstd
+        } else {
+            TransferCompression::None
+        };
+
+        // 1. Fetch TTHL leaves and verify Merkle root.
+        let tthl_req = format!("CGET tthl TTH/{tth} 0 -1\n");
+        stream.write_all(tthl_req.as_bytes()).await?;
+        let tthl_hdr = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+        let tthl_msg = AdcMessage::parse(&tthl_hdr)?;
+        if tthl_msg.command != AdcCommand::Snd {
+            return Err(CoreError::Transfer(format!("peer denied TTHL: {tthl_hdr}")));
+        }
+        let leaf_len = tthl_msg
+            .params
+            .get(3)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut leaf_bytes = vec![0u8; leaf_len];
+        stream.read_exact(&mut leaf_bytes).await?;
+
+        let block_size = dc_proto::merkle::calc_block_size(file_size, dc_proto::DEFAULT_MAX_LEVELS);
+        let tree = TigerTree::from_leaf_bytes(file_size, block_size, &leaf_bytes)
+            .ok_or_else(|| CoreError::Transfer("invalid TTHL leaf payload".into()))?;
+        if tree.root.to_base32() != tth {
+            return Err(CoreError::Transfer("TTHL root mismatch".into()));
+        }
+
+        // 2. Prepare temp file and SegmentCoordinator.
+        if let Some(parent) = temp_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut coord = SegmentCoordinator::new(file_size, block_size, true);
+        let file_name = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tth.to_string());
+        let key = format!("DL:{tth}:{peer_nick}");
+        let flags = format_flags(is_tls, compression, true);
+
+        self.transfers.write().insert(
+            key.clone(),
+            TransferSnapshot {
+                tth: tth.to_string(),
+                file_name: file_name.clone(),
+                peer_nick: peer_nick.to_string(),
+                direction: "download".into(),
+                size: file_size,
+                done_bytes: 0,
+                speed_bps: 0,
+                segments: coord.total_blocks,
+                flags,
+            },
+        );
+
+        let mut out_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .read(true)
+            .open(temp_path)?;
+        out_file.set_len(file_size)?;
+
+        let started = Instant::now();
+        while let Some(seg) = coord.assign_next(peer_nick) {
+            let flag_str = compression
+                .flag_name()
+                .map(|f| format!(" {f}"))
+                .unwrap_or_default();
+            let req = format!("CGET file TTH/{tth} {} {}{flag_str}\n", seg.offset, seg.len);
+            stream.write_all(req.as_bytes()).await?;
+
+            let snd_hdr = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+            let snd_msg = AdcMessage::parse(&snd_hdr)?;
+            if snd_msg.command != AdcCommand::Snd {
+                return Err(CoreError::Transfer(format!(
+                    "peer denied segment: {snd_hdr}"
+                )));
+            }
+            let expected_plain_len = snd_msg
+                .params
+                .get(3)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(seg.len as usize);
+            let comp_mode = snd_msg
+                .params
+                .get(4)
+                .map(|s| TransferCompression::from_adc_flag(s))
+                .unwrap_or(TransferCompression::None);
+            let wire_len = snd_msg
+                .get_named("CL")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(expected_plain_len);
+
+            let mut wire_buf = vec![0u8; wire_len];
+            stream.read_exact(&mut wire_buf).await?;
+            self.dl_limiter.consume(wire_len).await;
+
+            let plain = comp_mode.decompress(&wire_buf)?;
+            if plain.len() != expected_plain_len || !tree.verify_segment(seg.leaf_index, &plain) {
+                self.transfers.write().remove(&key);
+                return Err(CoreError::Transfer(format!(
+                    "Merkle leaf verification failed at segment {}",
+                    seg.leaf_index
+                )));
+            }
+
+            out_file.seek(SeekFrom::Start(seg.offset))?;
+            out_file.write_all(&plain)?;
+            coord.mark_completed(seg.leaf_index);
+
+            let done = coord.completed_bytes();
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            if let Some(snap) = self.transfers.write().get_mut(&key) {
+                snap.done_bytes = done;
+                snap.speed_bps = (done as f64 / elapsed) as u64;
+            }
+            let _ = self.storage.upsert_queue_item(&QueueItemRecord {
+                tth: tth.to_string(),
+                target_path: target_path.to_string_lossy().into_owned(),
+                temp_path: temp_path.to_string_lossy().into_owned(),
+                size: file_size,
+                priority: 3,
+                added_at: Utc::now().timestamp(),
+                completed_segments: coord.encode_bitmap(),
+            });
+        }
+
+        out_file.flush()?;
+        drop(out_file);
+        std::fs::rename(temp_path, target_path)?;
+        self.transfers.write().remove(&key);
+        let _ = self.storage.remove_queue_item(tth);
+        let _ = self.storage.record_finished_transfer(&FinishedTransfer {
+            id: 0,
+            direction: "download".into(),
+            tth: Some(tth.to_string()),
+            path: target_path.to_string_lossy().into_owned(),
+            size: file_size,
+            peer_nick: Some(peer_nick.to_string()),
+            hub_url: None,
+            finished_at: Utc::now().timestamp(),
+        });
+        Ok(())
+    }
+}
+
+/// Builds a `DirectoryNode` representing the user's current shared files from SQLite.
+pub fn build_own_filelist(storage: &Storage) -> Result<DirectoryNode, CoreError> {
+    let mut root = DirectoryNode::new("/");
+    let roots = storage.list_share_roots()?;
+    let all_files = storage.all_hashed_files()?;
+
+    for sr in roots {
+        let mut dir = DirectoryNode::new(sr.virtual_name.clone());
+        let prefix = sr.real_path.trim_end_matches(['/', '\\']);
+        for rec in &all_files {
+            if let Some(rel) = rec.path.strip_prefix(prefix) {
+                let rel = rel.trim_start_matches(['/', '\\']);
+                let name = Path::new(rel)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| rel.to_string());
+                dir.files.push(FileEntry {
+                    name,
+                    size: rec.size,
+                    tth: rec.tth.clone(),
+                    timestamp: Some(rec.mtime_sec),
+                });
+            }
+        }
+        root.dirs.push(dir);
+    }
+    Ok(root)
+}
+
+fn format_flags(is_tls: bool, comp: TransferCompression, mcn: bool) -> String {
+    let mut parts = Vec::new();
+    if is_tls {
+        parts.push("TLS");
+    }
+    match comp {
+        TransferCompression::Zstd => parts.push("ZST1"),
+        TransferCompression::Zlib => parts.push("ZLIG"),
+        TransferCompression::None => {}
+    }
+    if mcn {
+        parts.push("MCN1");
+    }
+    parts.join(" ")
+}
+
+async fn send_not_found<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    is_nmdc: bool,
+) -> Result<(), CoreError> {
+    if is_nmdc {
+        stream.write_all(b"$Error File Not Available|").await?;
+    } else {
+        stream
+            .write_all(b"CSTA 151 File\\sNot\\sAvailable\n")
+            .await?;
+    }
+    Ok(())
+}
+
+async fn read_line_delimited<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    delim: u8,
+    max_len: usize,
+) -> Result<String, CoreError> {
+    let mut buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(CoreError::Transfer("unexpected EOF".into()));
+        }
+        if byte[0] == delim {
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.len() > max_len {
+            return Err(CoreError::Transfer("protocol line exceeded limit".into()));
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_and_zlib_transfer_roundtrip() {
+        let payload = b"Direct Connect ZST1 transfer test payload ".repeat(64);
+        for mode in [
+            TransferCompression::None,
+            TransferCompression::Zlib,
+            TransferCompression::Zstd,
+        ] {
+            let compressed = mode.compress(&payload).unwrap();
+            let restored = mode.decompress(&compressed).unwrap();
+            assert_eq!(restored, payload);
+        }
+        assert!(TransferCompression::Zstd.compress(&payload).unwrap().len() < payload.len() / 2);
+    }
+}

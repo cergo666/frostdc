@@ -1,0 +1,255 @@
+//! Strongly-typed TOML configuration with refreshed 2026 default network URLs.
+
+use crate::StorageError;
+use dc_proto::Pid;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Refreshed, live-verified public DC hublists (NMDC / ADC / ADCS).
+pub const DEFAULT_HUBLIST_SERVERS: &[&str] = &[
+    "https://dchublist.org/hublist.xml.bz2",
+    "https://dchublist.org/adchublist.xml.bz2",
+    "https://dcnf.github.io/Hublist/hublist.xml.bz2",
+    "https://www.te-home.net/?do=hublist&get=hublist.xml.bz2",
+    "https://hublist.pwiam.com/hublist.xml.bz2",
+    "https://hublist.eu/hublist.xml.bz2",
+    "https://dchublist.ru/hublist.xml.bz2",
+    "https://dchublist.biz/?do=hublist&get=hublist.xml.bz2",
+];
+
+/// Refreshed, live-verified StrongDC++ DHT HTTP bootstrap endpoints.
+/// Note: `dht-server-php` requires a `User-Agent` starting with `"StrongDC++ "`.
+pub const DEFAULT_DHT_BOOTSTRAP_URLS: &[&str] = &["https://dht.hublist.eu/dcDHT.php"];
+
+/// Refreshed IPv4/IPv6 GeoLite2 Country `.mmdb` database endpoints.
+pub const DEFAULT_GEOIP_URLS: &[&str] = &[
+    "https://github.com/iceman50/exp-geoip2/releases/latest/download/GeoLite2-Country.mmdb",
+    "https://cdn.jsdelivr.net/npm/geolite2-country/GeoLite2-Country.mmdb.gz",
+];
+
+/// Clean plain-text HTTPS external IPv4 check endpoints.
+pub const DEFAULT_EXTERNAL_IP_V4_URLS: &[&str] =
+    &["https://api.ipify.org", "https://ipv4.icanhazip.com"];
+
+/// Clean plain-text HTTPS external IPv6 check endpoints.
+pub const DEFAULT_EXTERNAL_IP_V6_URLS: &[&str] =
+    &["https://api64.ipify.org", "https://ipv6.icanhazip.com"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IncomingMode {
+    Direct,
+    #[default]
+    Upnp,
+    Passive,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    // Identity
+    pub nick: String,
+    pub description: String,
+    pub email: String,
+    pub upload_speed: String,
+    pub pid: String,
+    pub default_nmdc_encoding: String,
+
+    // Directories
+    pub download_dir: String,
+    pub incomplete_dir: String,
+
+    // Network & ports
+    pub incoming_mode: IncomingMode,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub tls_port: u16,
+    pub dht_port: u16,
+    pub external_ip: String,
+    pub external_ip6: String,
+    pub bind_address: String,
+    pub use_tls: bool,
+    pub require_tls: bool,
+    pub allow_private_peers: bool,
+
+    // SOCKS5 proxy
+    pub socks_enabled: bool,
+    pub socks_host: String,
+    pub socks_port: u16,
+    pub socks_user: String,
+    pub socks_password: String,
+
+    // Transfers & limits
+    pub slots: u32,
+    pub download_slots: u32,
+    pub max_mcn_downloads: u32,
+    pub max_mcn_uploads: u32,
+    pub prefer_zstd: bool,
+    pub overlap_chunks: bool,
+    pub max_download_kibs: u64,
+    pub max_upload_kibs: u64,
+
+    // Share & hasher
+    pub hash_threads: usize,
+    pub hash_max_mibs: u64,
+    pub watch_share: bool,
+    pub skiplist: Vec<String>,
+
+    // DHT & GeoIP & Hublists
+    pub enable_dht: bool,
+    pub enable_geoip: bool,
+    pub auto_update_geoip: bool,
+    pub hublist_servers: Vec<String>,
+    pub dht_bootstrap_urls: Vec<String>,
+    pub geoip_urls: Vec<String>,
+    pub external_ip_v4_urls: Vec<String>,
+    pub external_ip_v6_urls: Vec<String>,
+
+    // Hardening limits (inspired by DC++ Experimental)
+    pub max_queued_protocol_bytes: usize,
+    pub max_concurrent_connections: usize,
+    pub max_udp_packet_bytes: usize,
+
+    // UI
+    pub dark_theme: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            nick: "FrostDCUser".to_string(),
+            description: "FrostDC".to_string(),
+            email: String::new(),
+            upload_speed: "100".to_string(),
+            pid: Pid::generate().to_base32(),
+            default_nmdc_encoding: "UTF-8".to_string(),
+            download_dir: String::new(),
+            incomplete_dir: String::new(),
+            incoming_mode: IncomingMode::Upnp,
+            tcp_port: 3000,
+            udp_port: 3000,
+            tls_port: 3001,
+            dht_port: 6250,
+            external_ip: String::new(),
+            external_ip6: String::new(),
+            bind_address: "0.0.0.0".to_string(),
+            use_tls: true,
+            require_tls: false,
+            allow_private_peers: false,
+            socks_enabled: false,
+            socks_host: String::new(),
+            socks_port: 1080,
+            socks_user: String::new(),
+            socks_password: String::new(),
+            slots: 5,
+            download_slots: 6,
+            max_mcn_downloads: 2,
+            max_mcn_uploads: 2,
+            prefer_zstd: true,
+            overlap_chunks: true,
+            max_download_kibs: 0,
+            max_upload_kibs: 0,
+            hash_threads: 0, // 0 = auto (rayon default)
+            hash_max_mibs: 0,
+            watch_share: true,
+            skiplist: vec![
+                "*.~*".into(),
+                "*.*~".into(),
+                "*.dctmp".into(),
+                "*.antifrag".into(),
+            ],
+            enable_dht: true,
+            enable_geoip: true,
+            auto_update_geoip: true,
+            hublist_servers: DEFAULT_HUBLIST_SERVERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            dht_bootstrap_urls: DEFAULT_DHT_BOOTSTRAP_URLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            geoip_urls: DEFAULT_GEOIP_URLS.iter().map(|s| s.to_string()).collect(),
+            external_ip_v4_urls: DEFAULT_EXTERNAL_IP_V4_URLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            external_ip_v6_urls: DEFAULT_EXTERNAL_IP_V6_URLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            max_queued_protocol_bytes: 16 * 1024 * 1024,
+            max_concurrent_connections: 512,
+            max_udp_packet_bytes: 8192,
+            dark_theme: true,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load_or_default(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), StorageError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FavoriteHub {
+    pub name: String,
+    pub address: String,
+    pub failover_addresses: Vec<String>,
+    pub description: String,
+    pub nick: String,
+    pub password: String,
+    pub user_description: String,
+    pub encoding: String,
+    pub auto_connect: bool,
+    pub share_profile: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FavoriteUser {
+    pub cid: String,
+    pub nick: String,
+    pub hub_url: String,
+    pub grant_slot: bool,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FavoritesFile {
+    pub hubs: Vec<FavoriteHub>,
+    pub users: Vec<FavoriteUser>,
+}
+
+impl FavoritesFile {
+    pub fn load_or_default(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), StorageError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+}

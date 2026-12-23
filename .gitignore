@@ -1,0 +1,9 @@
+/target/
+.codegraph/
+**/*.rs.bk
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.mmdb
+.DS_Store
+Thumbs.db

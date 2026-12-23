@@ -1,0 +1,21 @@
+[package]
+name = "frostdc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FrostDC — compact cross-platform egui desktop client for Direct Connect (NMDC/ADC/DHT)"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dc-core.workspace = true
+dc-proto.workspace = true
+dc-storage.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
