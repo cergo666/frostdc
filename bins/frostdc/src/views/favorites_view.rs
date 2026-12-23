@@ -22,13 +22,38 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
         .id_salt("favorites_table")
         .striped(true)
         .resizable(true)
-        .column(Column::initial(50.0))
-        .column(Column::initial(200.0).at_least(120.0))
-        .column(Column::remainder().at_least(180.0))
-        .column(Column::initial(90.0))
-        .column(Column::initial(110.0))
-        .column(Column::initial(180.0))
-        .header(22.0, |mut h| {
+        .column(
+            Column::initial(58.0)
+                .at_least(46.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(
+            Column::initial(220.0)
+                .at_least(120.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(Column::remainder().at_least(180.0).clip(true))
+        .column(
+            Column::initial(100.0)
+                .at_least(70.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(
+            Column::initial(120.0)
+                .at_least(75.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(
+            Column::initial(175.0)
+                .at_least(140.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .header(26.0, |mut h| {
             h.col(|ui| {
                 ui.strong("Авто");
             });
@@ -49,18 +74,57 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
             });
         })
         .body(|body| {
-            body.rows(24.0, favs.len(), |mut row| {
+            body.rows(28.0, favs.len(), |mut row| {
                 let i = row.index();
+                row.set_selected(app.selected_favorite_idx == Some(i));
                 row.col(|ui| {
                     if ui.checkbox(&mut favs[i].auto_connect, "").changed() {
                         changed = true;
                     }
                 });
                 row.col(|ui| {
-                    ui.label(&favs[i].name);
+                    let resp = ui.add(
+                        egui::Label::new(&favs[i].name)
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    );
+                    if resp.clicked() {
+                        app.selected_favorite_idx = Some(i);
+                    }
+                    if resp.double_clicked() {
+                        let enc = if favs[i].encoding.is_empty() {
+                            None
+                        } else {
+                            Some(favs[i].encoding.clone())
+                        };
+                        connect_req = Some((
+                            favs[i].address.clone(),
+                            favs[i].failover_addresses.clone(),
+                            enc,
+                        ));
+                    }
                 });
                 row.col(|ui| {
-                    ui.label(&favs[i].address);
+                    let resp = ui.add(
+                        egui::Label::new(&favs[i].address)
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    );
+                    if resp.clicked() {
+                        app.selected_favorite_idx = Some(i);
+                    }
+                    if resp.double_clicked() {
+                        let enc = if favs[i].encoding.is_empty() {
+                            None
+                        } else {
+                            Some(favs[i].encoding.clone())
+                        };
+                        connect_req = Some((
+                            favs[i].address.clone(),
+                            favs[i].failover_addresses.clone(),
+                            enc,
+                        ));
+                    }
                 });
                 row.col(|ui| {
                     ui.label(if favs[i].encoding.is_empty() {

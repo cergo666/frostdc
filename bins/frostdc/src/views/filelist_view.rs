@@ -128,7 +128,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                         }
                     }
                     app.status_banner = format!("Добавлено в очередь: {count} файлов");
-                    app.active_tab = ActiveTab::Queue;
+                    app.open_tab(ActiveTab::Queue);
                 }
             });
 
@@ -142,11 +142,26 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
-                .column(Column::remainder().at_least(160.0))
-                .column(Column::initial(90.0))
-                .column(Column::initial(180.0))
-                .column(Column::initial(80.0))
-                .header(20.0, |mut h| {
+                .column(Column::remainder().at_least(160.0).clip(true))
+                .column(
+                    Column::initial(95.0)
+                        .at_least(65.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(
+                    Column::initial(195.0)
+                        .at_least(100.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(
+                    Column::initial(95.0)
+                        .at_least(75.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .header(26.0, |mut h| {
                     h.col(|ui| {
                         ui.strong("Имя");
                     });
@@ -161,7 +176,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                     });
                 })
                 .body(|body| {
-                    body.rows(20.0, files.len(), |mut row| {
+                    body.rows(25.0, files.len(), |mut row| {
                         let f = &files[row.index()];
                         row.col(|ui| {
                             ui.label(&f.name);
@@ -176,7 +191,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                             if !f.tth.is_empty() && ui.small_button("Скачать").clicked() {
                                 let _ = app.engine.add_queue_item(&f.tth, &f.name, f.size);
                                 app.status_banner = format!("В очереди: {}", f.name);
-                                app.active_tab = ActiveTab::Queue;
+                                app.open_tab(ActiveTab::Queue);
                             }
                         });
                     });

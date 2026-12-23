@@ -138,14 +138,44 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui, hub_url: &str) {
                 .id_salt(format!("user_table_{}", hub.url))
                 .striped(true)
                 .resizable(true)
-                .column(Column::initial(140.0).at_least(90.0))
-                .column(Column::initial(78.0))
-                .column(Column::initial(95.0))
-                .column(Column::initial(105.0))
-                .column(Column::initial(46.0))
-                .column(Column::initial(100.0))
-                .column(Column::remainder().at_least(75.0))
-                .header(20.0, |mut h| {
+                .column(
+                    Column::initial(155.0)
+                        .at_least(90.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(
+                    Column::initial(92.0)
+                        .at_least(60.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(
+                    Column::initial(105.0)
+                        .at_least(60.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(
+                    Column::initial(118.0)
+                        .at_least(60.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(
+                    Column::initial(56.0)
+                        .at_least(42.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(
+                    Column::initial(115.0)
+                        .at_least(70.0)
+                        .resizable(true)
+                        .clip(true),
+                )
+                .column(Column::remainder().at_least(85.0).clip(true))
+                .header(26.0, |mut h| {
                     for (label, col) in [
                         ("Ник", UserSortCol::Nick),
                         ("Шара", UserSortCol::Share),
@@ -169,14 +199,14 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui, hub_url: &str) {
                     }
                 })
                 .body(|body| {
-                    body.rows(18.0, users.len(), |mut row| {
+                    body.rows(24.0, users.len(), |mut row| {
                         let u = &users[row.index()];
                         row.col(|ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().item_spacing.x = 5.0;
                                 paint_user_role_icon(ui, u);
                                 let resp = ui.add(
-                                    egui::Label::new(RichText::new(&u.nick).size(12.0).color(
+                                    egui::Label::new(RichText::new(&u.nick).size(13.0).color(
                                         if u.is_op {
                                             Color32::from_rgb(250, 204, 21)
                                         } else {
@@ -221,19 +251,19 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui, hub_url: &str) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(RichText::new(format_bytes(u.share_bytes)).size(11.5));
+                                    ui.label(RichText::new(format_bytes(u.share_bytes)).size(12.5));
                                 },
                             );
                         });
                         row.col(|ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(&u.description).size(11.5).weak())
+                                egui::Label::new(RichText::new(&u.description).size(12.5).weak())
                                     .truncate(),
                             );
                         });
                         row.col(|ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(&u.client).size(11.0).weak())
+                                egui::Label::new(RichText::new(&u.client).size(12.5).weak())
                                     .truncate(),
                             );
                         });
@@ -241,17 +271,17 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui, hub_url: &str) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(RichText::new(u.slots.to_string()).size(11.5));
+                                    ui.label(RichText::new(u.slots.to_string()).size(12.5));
                                 },
                             );
                         });
                         row.col(|ui| {
-                            ui.label(RichText::new(&u.ip).monospace().size(11.0));
+                            ui.label(RichText::new(&u.ip).monospace().size(12.5));
                         });
                         row.col(|ui| {
                             if !u.country.is_empty() {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().item_spacing.x = 5.0;
                                     paint_country_flag(ui, &u.country);
                                     let lbl = if u.country_name.is_empty() {
                                         u.country.clone()
@@ -259,7 +289,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui, hub_url: &str) {
                                         format!("{} - {}", u.country, u.country_name)
                                     };
                                     ui.add(
-                                        egui::Label::new(RichText::new(lbl).size(11.0)).truncate(),
+                                        egui::Label::new(RichText::new(lbl).size(12.5)).truncate(),
                                     );
                                 });
                             }
@@ -429,7 +459,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui, hub_url: &str) {
                                     let _ = eng.add_magnet(&magnet_uri).await;
                                 });
                                 app.status_banner = "Magnet добавлен в очередь".into();
-                                app.active_tab = ActiveTab::Queue;
+                                app.open_tab(ActiveTab::Queue);
                             }
                         });
                     } else {

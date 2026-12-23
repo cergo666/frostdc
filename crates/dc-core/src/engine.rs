@@ -124,6 +124,10 @@ pub enum EngineEvent {
         hub_url: String,
         encoding: String,
     },
+    HubTls {
+        hub_url: String,
+        is_tls: bool,
+    },
     Chat(ChatMessage),
     UsersUpdated {
         hub_url: String,
@@ -281,6 +285,11 @@ impl DcEngine {
                     Ok(EngineEvent::HubEncoding { hub_url, encoding }) => {
                         if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
                             h.encoding = encoding;
+                        }
+                    }
+                    Ok(EngineEvent::HubTls { hub_url, is_tls }) => {
+                        if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
+                            h.is_tls = is_tls;
                         }
                     }
                     Ok(EngineEvent::Chat(msg)) => {
@@ -528,6 +537,11 @@ impl DcEngineHandle {
                 })
                 .unwrap_or_else(|| st.config.default_nmdc_encoding.clone());
             let is_tls = trimmed.starts_with("nmdcs://") || trimmed.starts_with("adcs://");
+            let line_speed = if st.config.line_speed_mbps.trim().is_empty() {
+                "100".to_string()
+            } else {
+                st.config.line_speed_mbps.trim().to_string()
+            };
             let hub_cfg = HubConfig {
                 url: trimmed.clone(),
                 failover_urls,
@@ -547,6 +561,11 @@ impl DcEngineHandle {
                 pid,
                 max_line_bytes: st.config.max_queued_protocol_bytes,
                 allow_private_peers: st.config.allow_private_peers,
+                use_tls: st.config.use_tls,
+                active_mode: !matches!(st.config.incoming_mode, dc_storage::IncomingMode::Passive),
+                away_enabled: st.config.away_enabled,
+                line_speed,
+                connected_hubs: (st.hubs.len() as u32 + 1).max(1),
             };
             st.hubs
                 .entry(trimmed.clone())

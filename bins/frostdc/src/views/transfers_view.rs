@@ -12,13 +12,38 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
             .id_salt("active_transfers")
             .striped(true)
             .resizable(true)
-            .column(Column::remainder().at_least(160.0))
-            .column(Column::initial(110.0))
-            .column(Column::initial(72.0))
-            .column(Column::initial(130.0))
-            .column(Column::initial(95.0))
-            .column(Column::initial(110.0))
-            .header(20.0, |mut h| {
+            .column(Column::remainder().at_least(160.0).clip(true))
+            .column(
+                Column::initial(120.0)
+                    .at_least(70.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(
+                Column::initial(82.0)
+                    .at_least(56.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(
+                Column::initial(135.0)
+                    .at_least(85.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(
+                Column::initial(100.0)
+                    .at_least(70.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(
+                Column::initial(115.0)
+                    .at_least(75.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .header(26.0, |mut h| {
                 h.col(|ui| {
                     ui.strong("Файл");
                 });
@@ -39,7 +64,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                 });
             })
             .body(|body| {
-                body.rows(20.0, active.len(), |mut row| {
+                body.rows(25.0, active.len(), |mut row| {
                     let t = &active[row.index()];
                     let frac = if t.size == 0 {
                         1.0
@@ -78,11 +103,26 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
             .id_salt("download_queue")
             .striped(true)
             .resizable(true)
-            .column(Column::remainder().at_least(220.0))
-            .column(Column::initial(95.0))
-            .column(Column::initial(260.0))
-            .column(Column::initial(80.0))
-            .header(22.0, |mut h| {
+            .column(Column::remainder().at_least(220.0).clip(true))
+            .column(
+                Column::initial(100.0)
+                    .at_least(65.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(
+                Column::initial(260.0)
+                    .at_least(120.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(
+                Column::initial(90.0)
+                    .at_least(70.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .header(26.0, |mut h| {
                 h.col(|ui| {
                     ui.strong("Файл");
                 });
@@ -97,7 +137,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                 });
             })
             .body(|body| {
-                body.rows(22.0, queue.len(), |mut row| {
+                body.rows(25.0, queue.len(), |mut row| {
                     let item = &queue[row.index()];
                     let name = std::path::Path::new(&item.target_path)
                         .file_name()
@@ -131,11 +171,26 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
             .id_salt("finished_transfers")
             .striped(true)
             .resizable(true)
-            .column(Column::initial(75.0))
-            .column(Column::remainder().at_least(200.0))
-            .column(Column::initial(95.0))
-            .column(Column::initial(120.0))
-            .header(20.0, |mut h| {
+            .column(
+                Column::initial(82.0)
+                    .at_least(56.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(
+                Column::initial(100.0)
+                    .at_least(65.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(
+                Column::initial(130.0)
+                    .at_least(75.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .header(26.0, |mut h| {
                 h.col(|ui| {
                     ui.strong("Тип");
                 });
@@ -150,7 +205,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                 });
             })
             .body(|body| {
-                body.rows(20.0, finished.len(), |mut row| {
+                body.rows(25.0, finished.len(), |mut row| {
                     let f = &finished[row.index()];
                     let name = std::path::Path::new(&f.path)
                         .file_name()

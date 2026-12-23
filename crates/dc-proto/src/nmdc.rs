@@ -118,6 +118,11 @@ pub fn is_extended_lock(lock: &[u8]) -> bool {
     lock.starts_with(b"EXTENDEDPROTOCOL")
 }
 
+/// Checks whether an NMDC `$Lock` string advertises hybrid port TLS support (`EXTENDEDPROTOCOL_NMDC_TLS...`).
+pub fn is_nmdc_tls_lock(lock: &[u8]) -> bool {
+    lock.starts_with(b"EXTENDEDPROTOCOL_NMDC_TLS")
+}
+
 /// Computes the NMDC `$Key` response for a given `$Lock` challenge.
 pub fn lock_to_key(lock: &[u8]) -> Vec<u8> {
     if lock.len() < 3 {
@@ -684,5 +689,11 @@ mod tests {
             }
             _ => panic!("expected PM"),
         }
+    }
+
+    #[test]
+    fn detects_nmdc_tls_lock() {
+        assert!(is_nmdc_tls_lock(b"EXTENDEDPROTOCOL_NMDC_TLS_2516"));
+        assert!(!is_nmdc_tls_lock(b"EXTENDEDPROTOCOLMw91UqMT"));
     }
 }

@@ -61,13 +61,38 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
-        .column(Column::remainder().at_least(220.0))
-        .column(Column::initial(95.0))
-        .column(Column::initial(120.0))
-        .column(Column::initial(64.0))
-        .column(Column::initial(60.0))
-        .column(Column::initial(100.0))
-        .header(22.0, |mut h| {
+        .column(Column::remainder().at_least(220.0).clip(true))
+        .column(
+            Column::initial(100.0)
+                .at_least(65.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(
+            Column::initial(130.0)
+                .at_least(75.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(
+            Column::initial(72.0)
+                .at_least(50.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(
+            Column::initial(72.0)
+                .at_least(50.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .column(
+            Column::initial(105.0)
+                .at_least(80.0)
+                .resizable(true)
+                .clip(true),
+        )
+        .header(26.0, |mut h| {
             h.col(|ui| {
                 ui.strong("Файл");
             });
@@ -88,7 +113,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
             });
         })
         .body(|body| {
-            body.rows(22.0, results.len(), |mut row| {
+            body.rows(25.0, results.len(), |mut row| {
                 let r = &results[row.index()];
                 row.col(|ui| {
                     ui.label(&r.file_name);
@@ -110,7 +135,7 @@ pub fn show(app: &mut DcApp, ui: &mut egui::Ui) {
                         if ui.small_button("Скачать").clicked() {
                             let _ = app.engine.add_queue_item(tth, &r.file_name, r.size);
                             app.status_banner = format!("В очереди: {}", r.file_name);
-                            app.active_tab = ActiveTab::Queue;
+                            app.open_tab(ActiveTab::Queue);
                         }
                     }
                 });

@@ -154,6 +154,8 @@ pub struct AppConfig {
     pub show_country_in_chat: bool,
     pub show_ip_in_chat: bool,
     pub show_bottom_transfers: bool,
+    pub transfers_dock_height: f32,
+    pub transfer_columns: Vec<String>,
     pub confirm_hub_close: bool,
     pub open_system_log_on_start: bool,
     pub open_favorites_on_start: bool,
@@ -286,6 +288,24 @@ impl Default for AppConfig {
             show_country_in_chat: true,
             show_ip_in_chat: false,
             show_bottom_transfers: true,
+            transfers_dock_height: 195.0,
+            transfer_columns: [
+                "file",
+                "path",
+                "status",
+                "user",
+                "hub",
+                "remaining",
+                "speed",
+                "transferred",
+                "size",
+                "cipher",
+                "ip",
+                "country",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
             confirm_hub_close: false,
             open_system_log_on_start: true,
             open_favorites_on_start: false,
@@ -331,6 +351,12 @@ impl AppConfig {
                     } else {
                         "light".into()
                     };
+                }
+                if cfg.transfers_dock_height < 95.0 {
+                    cfg.transfers_dock_height = 195.0;
+                }
+                if cfg.transfer_columns.is_empty() {
+                    cfg.transfer_columns = Self::default().transfer_columns;
                 }
                 cfg
             }

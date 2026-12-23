@@ -6,11 +6,16 @@ use egui::{Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Ui, Vec2};
 
 pub use egui_phosphor::regular as ic;
 
-/// Draws a crisp `18×12` vector flag for 30+ countries, or a clean 2-letter badge fallback.
+/// Draws a crisp `20×13` vector flag for 30+ countries, or a clean 2-letter badge fallback.
 pub fn paint_country_flag(ui: &mut Ui, iso: &str) -> egui::Response {
-    let size = Vec2::new(18.0, 12.0);
+    let size = Vec2::new(20.0, 13.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
+    paint_country_flag_rect(&ui.painter_at(rect), rect, iso);
+    resp
+}
+
+/// Draws a crisp vector flag into an arbitrary `rect` using caller-supplied clipped painter.
+pub fn paint_country_flag_rect(p: &egui::Painter, rect: Rect, iso: &str) {
     let code = iso.trim().to_ascii_uppercase();
     let r = Rounding::same(1.5);
 
@@ -273,12 +278,17 @@ pub fn paint_country_flag(ui: &mut Ui, iso: &str) -> egui::Response {
     }
 
     p.rect_stroke(rect, r, Stroke::new(0.6_f32, Color32::from_black_alpha(90)));
-    resp
 }
 
 /// Draws a vibrant circular hub avatar with centered initial letter (FearDC hublist style).
 pub fn paint_hub_avatar(ui: &mut Ui, name: &str, diameter: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
+    paint_hub_avatar_rect(&ui.painter_at(rect), rect, name);
+}
+
+/// Draws a vibrant circular hub avatar into `rect` using caller-supplied clipped painter.
+pub fn paint_hub_avatar_rect(p: &egui::Painter, rect: Rect, name: &str) {
+    let diameter = rect.width().min(rect.height());
     let palette = [
         Color32::from_rgb(59, 130, 246),
         Color32::from_rgb(16, 185, 129),
@@ -299,7 +309,6 @@ pub fn paint_hub_avatar(ui: &mut Ui, name: &str, diameter: f32) {
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "H".to_string());
 
-    let p = ui.painter();
     p.circle_filled(rect.center(), diameter * 0.5, bg);
     p.text(
         rect.center(),
@@ -308,6 +317,53 @@ pub fn paint_hub_avatar(ui: &mut Ui, name: &str, diameter: f32) {
         FontId::proportional(diameter * 0.44),
         Color32::WHITE,
     );
+}
+
+/// Draws a colored circular icon badge used in the modern Settings sidebar.
+pub fn paint_circle_icon_badge(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    bg: Color32,
+    glyph: &str,
+) {
+    p.circle_filled(center, radius, bg);
+    p.text(
+        center,
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(radius * 1.15),
+        Color32::WHITE,
+    );
+}
+
+/// Draws a modern pill toggle switch (`42×22`).
+pub fn paint_toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let desired_size = Vec2::new(42.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired_size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let anim = ui.ctx().animate_bool(resp.id, *on);
+    let bg = if *on {
+        Color32::from_rgb(37, 99, 235)
+    } else {
+        Color32::from_rgb(68, 75, 88)
+    };
+    let p = ui.painter_at(rect);
+    let r = rect.height() * 0.5;
+    p.rect_filled(rect, Rounding::same(r), bg);
+    let knob_x = egui::lerp((rect.left() + r)..=(rect.right() - r), anim);
+    p.circle_filled(
+        egui::Pos2::new(knob_x, rect.center().y),
+        r - 3.0,
+        Color32::WHITE,
+    );
+    resp
 }
 
 /// Draws a compact rounded pill badge (`TLS`, `Verlihub`, `OP`, etc.).

@@ -1,7 +1,10 @@
 //! Fonts (`Noto Sans` / `DejaVu Sans` / OS native + `egui-phosphor`),
 //! 3 polished themes (`dark`, `light`, `classic`), and Russian size/number formatters.
 
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, Rounding, Stroke, Visuals};
+use egui::{
+    Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Margin, Rounding, Stroke,
+    TextStyle, Vec2, Visuals,
+};
 use std::path::Path;
 
 pub fn setup_fonts(ctx: &Context) {
@@ -65,34 +68,61 @@ pub fn apply_theme(ctx: &Context, mode: &str, ui_scale: f32) {
         "classic" => apply_classic(ctx),
         _ => apply_dark(ctx),
     }
+    apply_base_style(ctx);
     ctx.set_pixels_per_point(ui_scale.clamp(0.85, 2.0));
+}
+
+fn apply_base_style(ctx: &Context) {
+    ctx.style_mut(|style| {
+        style.text_styles = [
+            (TextStyle::Heading, FontId::proportional(17.5)),
+            (
+                TextStyle::Name("Heading2".into()),
+                FontId::proportional(15.5),
+            ),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(13.8)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+            (TextStyle::Small, FontId::proportional(12.2)),
+        ]
+        .into();
+
+        style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+        style.spacing.button_padding = Vec2::new(11.0, 6.0);
+        style.spacing.interact_size = Vec2::new(38.0, 30.0);
+        style.spacing.window_margin = Margin::same(16.0);
+        style.spacing.menu_margin = Margin::same(8.0);
+        style.spacing.indent = 18.0;
+        style.spacing.scroll.bar_width = 8.0;
+        style.interaction.resize_grab_radius_side = 6.0;
+    });
 }
 
 pub fn apply_dark(ctx: &Context) {
     let mut v = Visuals::dark();
-    v.panel_fill = Color32::from_rgb(22, 24, 29);
-    v.window_fill = Color32::from_rgb(26, 29, 36);
-    v.extreme_bg_color = Color32::from_rgb(15, 17, 21);
-    v.faint_bg_color = Color32::from_rgb(30, 34, 42);
+    v.panel_fill = Color32::from_rgb(24, 26, 31);
+    v.window_fill = Color32::from_rgb(28, 31, 38);
+    v.extreme_bg_color = Color32::from_rgb(18, 20, 25);
+    v.faint_bg_color = Color32::from_rgb(34, 38, 46);
     v.code_bg_color = Color32::from_rgb(28, 32, 40);
-    v.window_rounding = Rounding::same(6.0);
-    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66));
+    v.window_rounding = Rounding::same(10.0);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 58, 72));
 
-    v.widgets.noninteractive.bg_fill = Color32::from_rgb(30, 34, 42);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 50, 62));
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(218, 224, 234));
+    v.widgets.noninteractive.bg_fill = Color32::from_rgb(34, 38, 46);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66));
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
 
-    v.widgets.inactive.bg_fill = Color32::from_rgb(38, 43, 54);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 63, 78));
-    v.widgets.inactive.rounding = Rounding::same(4.0);
+    v.widgets.inactive.bg_fill = Color32::from_rgb(42, 47, 58);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(60, 68, 84));
+    v.widgets.inactive.rounding = Rounding::same(7.0);
 
-    v.widgets.hovered.bg_fill = Color32::from_rgb(50, 58, 74);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(80, 130, 210));
-    v.widgets.hovered.rounding = Rounding::same(4.0);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(54, 62, 78);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));
+    v.widgets.hovered.rounding = Rounding::same(7.0);
 
     v.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.active.rounding = Rounding::same(4.0);
+    v.widgets.active.rounding = Rounding::same(7.0);
 
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(37, 99, 235, 130);
     v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));

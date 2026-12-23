@@ -26,8 +26,8 @@ pub use merkle::{
     hash_bytes_parallel, TigerTree, TigerTreeHasher, TthValue, BASE_BLOCK_SIZE, DEFAULT_MAX_LEVELS,
 };
 pub use nmdc::{
-    escape_nmdc, is_extended_lock, lock_to_key, unescape_nmdc, NmdcCommand, NmdcEncoding,
-    NmdcMyInfo,
+    escape_nmdc, is_extended_lock, is_nmdc_tls_lock, lock_to_key, unescape_nmdc, NmdcCommand,
+    NmdcEncoding, NmdcMyInfo,
 };
 pub use sudp::{sudp_decrypt, sudp_encrypt};
 pub use tiger::{tiger_digest, TigerHash, TIGER_BYTES};

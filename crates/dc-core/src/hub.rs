@@ -8,8 +8,8 @@ use crate::search::SearchResultItem;
 use crate::tls::TlsMaterial;
 use chrono::Utc;
 use dc_proto::{
-    adc::CLIENT_ADC_FEATURES, decode_base32, is_extended_lock, lock_to_key, sudp_encrypt,
-    AdcCommand, AdcMessage, AdcType, Cid, HubUrl, NmdcCommand, NmdcEncoding, Pid,
+    adc::CLIENT_ADC_FEATURES, decode_base32, is_extended_lock, is_nmdc_tls_lock, lock_to_key,
+    sudp_encrypt, AdcCommand, AdcMessage, AdcType, Cid, HubUrl, NmdcCommand, NmdcEncoding, Pid,
 };
 use dc_storage::{HashedFileRecord, ShareIndexer, Storage};
 use std::collections::{HashMap, HashSet};
@@ -52,6 +52,18 @@ pub struct HubConfig {
     pub pid: Pid,
     pub max_line_bytes: usize,
     pub allow_private_peers: bool,
+    pub use_tls: bool,
+    pub active_mode: bool,
+    pub away_enabled: bool,
+    pub line_speed: String,
+    pub connected_hubs: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionExit {
+    Reconnect,
+    Stop,
+    UpgradeToTls,
 }
 
 pub fn spawn_hub(
@@ -95,6 +107,8 @@ async fn run_hub_loop(
         }
     }
     let mut url_idx = 0usize;
+    let mut force_tls_upgrade = false;
+    let mut tls_upgrade_failed = false;
 
     loop {
         let current_url_str = urls[url_idx % urls.len()].clone();
@@ -107,9 +121,15 @@ async fn run_hub_loop(
             break;
         };
 
+        let use_tls_now = hub_url.protocol.is_tls() || (force_tls_upgrade && !tls_upgrade_failed);
+
         let _ = events.send(EngineEvent::HubStatus {
             hub_url: cfg.url.clone(),
-            status: format!("Connecting to {}...", hub_url.normalized()),
+            status: if force_tls_upgrade {
+                format!("Переход на TLS ({})...", hub_url.socket_addr_str())
+            } else {
+                format!("Подключение к {}...", hub_url.normalized())
+            },
             connected: false,
         });
 
@@ -128,6 +148,8 @@ async fn run_hub_loop(
                     connected: false,
                 });
                 url_idx += 1;
+                force_tls_upgrade = false;
+                tls_upgrade_failed = false;
                 if wait_reconnect_or_stop(&mut rx, Duration::from_secs(10)).await {
                     break;
                 }
@@ -140,6 +162,8 @@ async fn run_hub_loop(
                     connected: false,
                 });
                 url_idx += 1;
+                force_tls_upgrade = false;
+                tls_upgrade_failed = false;
                 if wait_reconnect_or_stop(&mut rx, Duration::from_secs(10)).await {
                     break;
                 }
@@ -147,7 +171,7 @@ async fn run_hub_loop(
             }
         };
 
-        let should_stop = if hub_url.protocol.is_tls() {
+        let exit = if use_tls_now {
             let connector = match tls.connector(hub_url.keyprint.clone()) {
                 Ok(c) => c,
                 Err(e) => {
@@ -161,8 +185,12 @@ async fn run_hub_loop(
                 });
             match connector.connect(sni_host, tcp).await {
                 Ok(tls_stream) => {
+                    let _ = events.send(EngineEvent::HubTls {
+                        hub_url: cfg.url.clone(),
+                        is_tls: true,
+                    });
                     if hub_url.protocol.is_adc() {
-                        run_adc_session(
+                        if run_adc_session(
                             tls_stream,
                             &cfg,
                             &geoip,
@@ -172,39 +200,83 @@ async fn run_hub_loop(
                             &mut rx,
                         )
                         .await
+                        {
+                            SessionExit::Stop
+                        } else {
+                            SessionExit::Reconnect
+                        }
                     } else {
                         run_nmdc_session(
-                            tls_stream, &cfg, &geoip, &storage, &indexer, &events, &mut rx,
+                            tls_stream, &cfg, &geoip, &storage, &indexer, &events, &mut rx, true,
+                            false,
                         )
                         .await
                     }
                 }
                 Err(e) => {
+                    if force_tls_upgrade && !hub_url.protocol.is_tls() {
+                        tls_upgrade_failed = true;
+                        force_tls_upgrade = false;
+                        continue;
+                    }
                     let _ = events.send(EngineEvent::HubStatus {
                         hub_url: cfg.url.clone(),
                         status: format!("TLS handshake failed: {e}"),
                         connected: false,
                     });
-                    false
+                    SessionExit::Reconnect
                 }
             }
-        } else if hub_url.protocol.is_adc() {
-            run_adc_session(tcp, &cfg, &geoip, &storage, &events, &on_dht_peer, &mut rx).await
         } else {
-            run_nmdc_session(tcp, &cfg, &geoip, &storage, &indexer, &events, &mut rx).await
+            let _ = events.send(EngineEvent::HubTls {
+                hub_url: cfg.url.clone(),
+                is_tls: false,
+            });
+            if hub_url.protocol.is_adc() {
+                if run_adc_session(tcp, &cfg, &geoip, &storage, &events, &on_dht_peer, &mut rx)
+                    .await
+                {
+                    SessionExit::Stop
+                } else {
+                    SessionExit::Reconnect
+                }
+            } else {
+                run_nmdc_session(
+                    tcp,
+                    &cfg,
+                    &geoip,
+                    &storage,
+                    &indexer,
+                    &events,
+                    &mut rx,
+                    false,
+                    cfg.use_tls && !tls_upgrade_failed,
+                )
+                .await
+            }
         };
 
-        if should_stop {
-            let _ = events.send(EngineEvent::HubStatus {
-                hub_url: cfg.url.clone(),
-                status: "Disconnected".into(),
-                connected: false,
-            });
-            break;
-        }
-        url_idx += 1;
-        if wait_reconnect_or_stop(&mut rx, Duration::from_secs(15)).await {
-            break;
+        match exit {
+            SessionExit::UpgradeToTls => {
+                force_tls_upgrade = true;
+                continue;
+            }
+            SessionExit::Stop => {
+                let _ = events.send(EngineEvent::HubStatus {
+                    hub_url: cfg.url.clone(),
+                    status: "Отключён".into(),
+                    connected: false,
+                });
+                break;
+            }
+            SessionExit::Reconnect => {
+                url_idx += 1;
+                force_tls_upgrade = false;
+                tls_upgrade_failed = false;
+                if wait_reconnect_or_stop(&mut rx, Duration::from_secs(15)).await {
+                    break;
+                }
+            }
         }
     }
 }
@@ -223,6 +295,7 @@ async fn wait_reconnect_or_stop(rx: &mut mpsc::Receiver<HubCommand>, delay: Dura
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_nmdc_session<S>(
     mut stream: S,
     cfg: &HubConfig,
@@ -231,7 +304,9 @@ async fn run_nmdc_session<S>(
     indexer: &ShareIndexer,
     events: &broadcast::Sender<EngineEvent>,
     rx: &mut mpsc::Receiver<HubCommand>,
-) -> bool
+    is_tls_session: bool,
+    can_upgrade_tls: bool,
+) -> SessionExit
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -267,7 +342,7 @@ where
             }
             Some(cmd) = rx.recv() => {
                 match cmd {
-                    HubCommand::Disconnect => return true,
+                    HubCommand::Disconnect => return SessionExit::Stop,
                     HubCommand::SetEncoding(label) => {
                         enc = NmdcEncoding::from_label(&label);
                         detected_cp1251 = false;
@@ -279,7 +354,7 @@ where
                     HubCommand::Say(text) => {
                         let line = format!("<{}> {}|", cfg.nick, dc_proto::escape_nmdc(&text));
                         if stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await.is_err() {
-                            return false;
+                            return SessionExit::Reconnect;
                         }
                     }
                     HubCommand::PrivateMessage { target, message } => {
@@ -290,7 +365,7 @@ where
                             dc_proto::escape_nmdc(&message)
                         );
                         if stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await.is_err() {
-                            return false;
+                            return SessionExit::Reconnect;
                         }
                     }
                     HubCommand::Search { text, tth, .. } => {
@@ -301,20 +376,20 @@ where
                             format!("$Search Hub:{} F?F?0?1?{q}|", cfg.nick)
                         };
                         if stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await.is_err() {
-                            return false;
+                            return SessionExit::Reconnect;
                         }
                     }
                 }
             }
             res = stream.read(&mut read_buf) => {
                 let n = match res {
-                    Ok(0) | Err(_) => return false,
+                    Ok(0) | Err(_) => return SessionExit::Reconnect,
                     Ok(n) => n,
                 };
                 pending.extend_from_slice(&read_buf[..n]);
                 if pending.len() > cfg.max_line_bytes.max(1024 * 1024) {
                     warn!("NMDC hub exceeded max buffered bytes, disconnecting");
-                    return false;
+                    return SessionExit::Reconnect;
                 }
                 while let Some(pos) = pending.iter().position(|&b| b == b'|') {
                     let frame: Vec<u8> = pending.drain(..=pos).collect();
@@ -333,8 +408,16 @@ where
                     }
                     match parsed_cmd {
                         NmdcCommand::Lock { lock, .. } => {
+                            if can_upgrade_tls && is_nmdc_tls_lock(&lock) {
+                                return SessionExit::UpgradeToTls;
+                            }
                             if is_extended_lock(&lock) {
-                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch|").await;
+                                let sup: &[u8] = if cfg.use_tls || is_tls_session {
+                                    b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS ZPipe0|"
+                                } else {
+                                    b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch ZPipe0|"
+                                };
+                                let _ = stream.write_all(sup).await;
                             }
                             let key = lock_to_key(&lock);
                             let mut key_cmd = b"$Key ".to_vec();
@@ -347,6 +430,11 @@ where
                                 sent_nick = true;
                             }
                         }
+                        NmdcCommand::Supports(list) => {
+                            if can_upgrade_tls && list.iter().any(|f| f.eq_ignore_ascii_case("TLS")) {
+                                return SessionExit::UpgradeToTls;
+                            }
+                        }
                         NmdcCommand::GetPass => {
                             let line = format!("$MyPass {}|", cfg.password);
                             let _ = stream.write_all(&encode_out(&line, &enc, detected_cp1251)).await;
@@ -354,23 +442,66 @@ where
                         NmdcCommand::Hello(nick) => {
                             if nick == cfg.nick {
                                 let _ = stream.write_all(b"$Version 1,0091|$GetNickList|").await;
+                                let mode_ch = if cfg.active_mode { 'A' } else { 'P' };
+                                let mut flag: u8 = 0x01;
+                                if cfg.away_enabled {
+                                    flag |= 0x02;
+                                }
+                                if is_tls_session || cfg.use_tls {
+                                    flag |= 0x10;
+                                }
+                                let flag_ch = flag as char;
                                 let myinfo = format!(
-                                    "$MyINFO $ALL {} {}<FrostDC V:0.1,M:P,H:1/0/0,S:{}>$$100\x01${}${}$|",
-                                    cfg.nick, cfg.description, cfg.slots, cfg.email, cfg.share_bytes
+                                    "$MyINFO $ALL {} {}<FrostDC V:0.1.0,M:{mode_ch},H:{}/0/0,S:{}>${}${}{flag_ch}${}${}$|",
+                                    cfg.nick,
+                                    dc_proto::escape_nmdc(&cfg.description),
+                                    cfg.connected_hubs.max(1),
+                                    cfg.slots,
+                                    " ",
+                                    dc_proto::escape_nmdc(&cfg.line_speed),
+                                    dc_proto::escape_nmdc(&cfg.email),
+                                    cfg.share_bytes
                                 );
                                 let _ = stream.write_all(&encode_out(&myinfo, &enc, detected_cp1251)).await;
                                 let _ = events.send(EngineEvent::HubStatus {
                                     hub_url: cfg.url.clone(),
-                                    status: "Подключён (NMDC)".into(),
+                                    status: if is_tls_session {
+                                        "Подключён (NMDCS / TLS)".into()
+                                    } else {
+                                        "Подключён (NMDC)".into()
+                                    },
                                     connected: true,
                                 });
                             }
                         }
-                        NmdcCommand::HubName(name) => {
+                        NmdcCommand::HubName(raw_name) => {
+                            if let Some((short, rest)) = raw_name.split_once(" - ") {
+                                if !short.trim().is_empty() && rest.chars().count() > 32 {
+                                    let _ = events.send(EngineEvent::HubName {
+                                        hub_url: cfg.url.clone(),
+                                        name: short.trim().to_string(),
+                                    });
+                                    let _ = events.send(EngineEvent::HubTopic {
+                                        hub_url: cfg.url.clone(),
+                                        topic: rest.trim().to_string(),
+                                    });
+                                    continue;
+                                }
+                            }
                             let _ = events.send(EngineEvent::HubName {
                                 hub_url: cfg.url.clone(),
-                                name,
+                                name: raw_name.trim().to_string(),
                             });
+                        }
+                        NmdcCommand::ForceMove(target) => {
+                            let _ = events.send(EngineEvent::Chat(ChatMessage {
+                                hub_url: cfg.url.clone(),
+                                from: String::new(),
+                                to: None,
+                                text: format!("*** Перенаправление хаба на: {target}"),
+                                timestamp: Utc::now().timestamp(),
+                                is_pm: false,
+                            }));
                         }
                         NmdcCommand::HubTopic(topic) => {
                             let _ = events.send(EngineEvent::HubTopic {
@@ -486,12 +617,19 @@ where
                                 );
                                 if let Some(target_nick) = source.strip_prefix("Hub:") {
                                     let _ = target_nick;
-                                    let _ = stream.write_all(&enc.encode(&sr)).await;
+                                    let _ = stream
+                                        .write_all(&encode_out(&sr, &enc, detected_cp1251))
+                                        .await;
                                 } else if let Ok(addr) = source.parse::<SocketAddr>() {
                                     if cfg.allow_private_peers || !is_private_or_local_ip(addr.ip())
                                     {
                                         if let Ok(udp) = UdpSocket::bind("0.0.0.0:0").await {
-                                            let _ = udp.send_to(&enc.encode(&sr), addr).await;
+                                            let _ = udp
+                                                .send_to(
+                                                    &encode_out(&sr, &enc, detected_cp1251),
+                                                    addr,
+                                                )
+                                                .await;
                                         }
                                     }
                                 }
