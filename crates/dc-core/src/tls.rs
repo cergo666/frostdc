@@ -78,6 +78,23 @@ impl TlsMaterial {
             .with_no_client_auth();
         Ok(TlsConnector::from(Arc::new(config)))
     }
+    /// Presents the local DC certificate on peer connections that request mutual TLS.
+    pub fn peer_connector(
+        &self,
+        expected_keyprint: Option<String>,
+    ) -> Result<TlsConnector, CoreError> {
+        Self::install_provider();
+        let verifier = Arc::new(KeyprintVerifier { expected_keyprint });
+        let config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(self.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone())),
+            )
+            .map_err(|error| CoreError::Tls(error.to_string()))?;
+        Ok(TlsConnector::from(Arc::new(config)))
+    }
 }
 
 #[derive(Debug)]
@@ -107,20 +124,30 @@ impl ServerCertVerifier for KeyprintVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

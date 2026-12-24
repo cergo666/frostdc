@@ -49,11 +49,13 @@ pub enum IncomingMode {
 pub struct AppConfig {
     // Identity
     pub nick: String,
+    pub ignored_users: Vec<(String, String)>,
     pub description: String,
     pub email: String,
     pub upload_speed: String,
     pub pid: String,
     pub default_nmdc_encoding: String,
+    pub detect_nmdc_encoding: bool,
 
     // Directories
     pub download_dir: String,
@@ -112,17 +114,26 @@ pub struct AppConfig {
 
     // UI
     pub dark_theme: bool,
+    pub compact_ui: bool,
+    pub show_hub_images: bool,
+    pub auto_user_avatars: bool,
+    pub ui_scale_percent: u16,
+    pub recent_hubs: Vec<String>,
+    pub show_sidebar: bool,
+    pub show_transfer_dock: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             nick: "FrostDCUser".to_string(),
+            ignored_users: Vec::new(),
             description: "FrostDC".to_string(),
             email: String::new(),
             upload_speed: "100".to_string(),
             pid: Pid::generate().to_base32(),
             default_nmdc_encoding: "UTF-8".to_string(),
+            detect_nmdc_encoding: true,
             download_dir: String::new(),
             incomplete_dir: String::new(),
             incoming_mode: IncomingMode::Upnp,
@@ -182,6 +193,13 @@ impl Default for AppConfig {
             max_concurrent_connections: 512,
             max_udp_packet_bytes: 8192,
             dark_theme: true,
+            compact_ui: false,
+            show_hub_images: true,
+            auto_user_avatars: true,
+            ui_scale_percent: 100,
+            recent_hubs: Vec::new(),
+            show_sidebar: true,
+            show_transfer_dock: false,
         }
     }
 }

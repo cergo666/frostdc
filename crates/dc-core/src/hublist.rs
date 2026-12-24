@@ -24,6 +24,8 @@ pub struct PublicHubEntry {
     pub country: String,
     pub reliability: String,
     pub source_url: String,
+    #[serde(default)]
+    pub image_url: String,
 }
 
 /// Fetches all configured hublist URLs in parallel, decompresses, parses, and deduplicates them.
@@ -121,6 +123,9 @@ pub fn parse_hublist_xml(xml: &str, source_url: &str) -> Result<Vec<PublicHubEnt
                 for attr in e.attributes().flatten() {
                     let v = attr.unescape_value().unwrap_or_default();
                     match attr.key.as_ref() {
+                        b"Icon" | b"Logo" | b"Image" if hub.image_url.is_empty() => {
+                            hub.image_url = v.into_owned()
+                        }
                         b"Name" => hub.name = v.into_owned(),
                         b"Address" => hub.address = v.into_owned(),
                         b"Description" => hub.description = v.into_owned(),

@@ -39,6 +39,10 @@ pub struct OnlineUser {
     pub flag: String,
     pub is_op: bool,
     pub is_bot: bool,
+    #[serde(default)]
+    pub avatar_tth: String,
+    #[serde(default)]
+    pub tcp_active: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +69,12 @@ pub struct TransferSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubUserCommand {
+    pub label: String,
+    pub prompts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HubSnapshot {
     pub url: String,
     pub name: String,
@@ -72,6 +82,16 @@ pub struct HubSnapshot {
     pub connected: bool,
     pub users: Vec<OnlineUser>,
     pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub commands: Vec<HubUserCommand>,
+    #[serde(default)]
+    pub image_url: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub avatar_extension: bool,
+    #[serde(default)]
+    pub nmdc_tls: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,6 +121,20 @@ pub enum EngineEvent {
         status: String,
         connected: bool,
     },
+    HubTopic {
+        hub_url: String,
+        topic: String,
+    },
+    HubImage {
+        hub_url: String,
+        url: String,
+        preferred: bool,
+    },
+    NmdcFeatures {
+        hub_url: String,
+        avatar: bool,
+        tls: bool,
+    },
     HubName {
         hub_url: String,
         name: String,
@@ -109,6 +143,10 @@ pub enum EngineEvent {
     UsersUpdated {
         hub_url: String,
         users: Vec<OnlineUser>,
+    },
+    UserCommands {
+        hub_url: String,
+        commands: Vec<HubUserCommand>,
     },
     SearchResult(SearchResultItem),
     Log(String),
@@ -178,7 +216,14 @@ impl DcEngine {
             max_download_kibs: config.max_download_kibs,
             max_upload_kibs: config.max_upload_kibs,
         });
-        let _ = transfers.start_listeners(&config.bind_address).await;
+        transfers.set_upload_slots(config.slots);
+        let (tcp_bound, tls_bound) = transfers.start_listeners(&config.bind_address).await;
+        if matches!(config.incoming_mode, dc_storage::IncomingMode::Direct) {
+            if let Ok(ip) = config.external_ip.parse::<std::net::Ipv4Addr>() {
+                let address = |port: u16| std::net::SocketAddr::from((ip, port));
+                transfers.set_nmdc_endpoints(tcp_bound.map(address), tls_bound.map(address));
+            }
+        }
 
         let state = Arc::new(RwLock::new(EngineState {
             external_ip: config.external_ip.clone(),
@@ -186,7 +231,10 @@ impl DcEngine {
             favorites: favorites.clone(),
             hubs: HashMap::new(),
             hub_txs: HashMap::new(),
-            public_hubs: Vec::new(),
+            public_hubs: std::fs::read(paths.hublists_dir.join("catalog.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default(),
             search_results: Vec::new(),
             filelists: HashMap::new(),
         }));
@@ -217,19 +265,46 @@ impl DcEngine {
                         connected,
                     }) => {
                         let mut st = st_agg.write();
-                        let h = st
-                            .hubs
-                            .entry(hub_url.clone())
-                            .or_insert_with(|| HubSnapshot {
-                                url: hub_url,
-                                name: String::new(),
-                                status: String::new(),
-                                connected: false,
-                                users: Vec::new(),
-                                messages: Vec::new(),
-                            });
+                        let Some(h) = st.hubs.get_mut(&hub_url) else {
+                            continue;
+                        };
                         h.status = status;
                         h.connected = connected;
+                        if !connected {
+                            h.commands.clear();
+                            h.users.clear();
+                        }
+                    }
+                    Ok(EngineEvent::UserCommands { hub_url, commands }) => {
+                        if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
+                            h.commands = commands;
+                        }
+                    }
+                    Ok(EngineEvent::HubTopic { hub_url, topic }) => {
+                        if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
+                            h.topic = topic;
+                        }
+                    }
+                    Ok(EngineEvent::HubImage {
+                        hub_url,
+                        url,
+                        preferred,
+                    }) => {
+                        if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
+                            if preferred || h.image_url.is_empty() {
+                                h.image_url = url;
+                            }
+                        }
+                    }
+                    Ok(EngineEvent::NmdcFeatures {
+                        hub_url,
+                        avatar,
+                        tls,
+                    }) => {
+                        if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
+                            h.avatar_extension = avatar;
+                            h.nmdc_tls = tls;
+                        }
                     }
                     Ok(EngineEvent::HubName { hub_url, name }) => {
                         if let Some(h) = st_agg.write().hubs.get_mut(&hub_url) {
@@ -309,6 +384,18 @@ impl DcEngine {
                 let res =
                     map_upnp_ports(cfg.tcp_port, cfg.tls_port, cfg.udp_port, cfg.dht_port).await;
                 if let Some(ip) = res.external_ip {
+                    let mapped = |label| {
+                        res.mapped_ports
+                            .iter()
+                            .find(|(kind, _)| kind == label)
+                            .map(|(_, port)| std::net::SocketAddr::new(ip, *port))
+                    };
+                    if ip.is_ipv4() && !crate::rate_limit::is_private_or_local_ip(ip) {
+                        h_net.transfers.set_nmdc_endpoints(
+                            mapped("TCP").filter(|_| tcp_bound.is_some()),
+                            mapped("TLS").filter(|_| tls_bound.is_some()),
+                        );
+                    }
                     h_net.state.write().external_ip = ip.to_string();
                 }
             }
@@ -382,6 +469,173 @@ impl DcEngineHandle {
             .collect()
     }
 
+    pub fn peer_filelist_label(hub: &str, nick: &str) -> String {
+        format!("{nick} · {hub}")
+    }
+
+    async fn fetch_peer(
+        &self,
+        hub: &str,
+        nick: &str,
+        identifier: String,
+    ) -> Result<Vec<u8>, CoreError> {
+        let tx = self
+            .state
+            .read()
+            .hub_txs
+            .get(hub)
+            .cloned()
+            .ok_or_else(|| CoreError::Hub("Хаб отключён".into()))?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tx.send(HubCommand::Fetch {
+                nick: nick.into(),
+                identifier,
+                reply,
+            })
+            .await
+            .map_err(|_| CoreError::Hub("Хаб отключён".into()))?;
+            result
+                .await
+                .map_err(|_| CoreError::Transfer("Соединение с участником прервано".into()))?
+        })
+        .await
+        .map_err(|_| CoreError::Transfer("Участник не ответил за 30 секунд".into()))?
+    }
+
+    pub async fn fetch_peer_filelist(&self, hub: &str, nick: &str) -> Result<String, CoreError> {
+        let bytes = self.fetch_peer(hub, nick, "files.xml.bz2".into()).await?;
+        let label = Self::peer_filelist_label(hub, nick);
+        let path = self.peer_filelist_path(hub, nick);
+        let tree = tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
+            let tree = DirectoryNode::decode(&bytes, FileListFormat::Bz2)?;
+            let temp = path.with_extension(format!("{}.tmp", Pid::generate().to_base32()));
+            let saved = std::fs::write(&temp, &bytes).and_then(|_| std::fs::rename(&temp, &path));
+            if let Err(error) = saved {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error.into());
+            }
+            Ok(tree)
+        })
+        .await
+        .map_err(|e| CoreError::Transfer(e.to_string()))??;
+        self.state.write().filelists.insert(label.clone(), tree);
+        Ok(label)
+    }
+
+    fn peer_filelist_path(&self, hub: &str, nick: &str) -> std::path::PathBuf {
+        let id = Cid::from_nmdc_nick(nick, hub).to_base32();
+        self.paths.filelists_dir.join(format!("{id}.xml.bz2"))
+    }
+
+    pub async fn browse_peer_filelist(&self, hub: &str, nick: &str) -> Result<String, CoreError> {
+        let label = Self::peer_filelist_label(hub, nick);
+        if self.state.read().filelists.contains_key(&label) {
+            return Ok(label);
+        }
+        let path = self.peer_filelist_path(hub, nick);
+        if path.is_file() {
+            let cached = tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(path)?;
+                DirectoryNode::decode(&bytes, FileListFormat::Bz2)
+            })
+            .await;
+            if let Ok(Ok(tree)) = cached {
+                self.state.write().filelists.insert(label.clone(), tree);
+                return Ok(label);
+            }
+        }
+        self.fetch_peer_filelist(hub, nick).await
+    }
+
+    pub async fn fetch_hub_image(&self, address: &str) -> Result<Vec<u8>, CoreError> {
+        use std::net::IpAddr;
+        let error = |message: &str| CoreError::Hublist(message.into());
+        let url =
+            reqwest::Url::parse(address).map_err(|_| error("Некорректный адрес изображения"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| error("Адрес изображения без хоста"))?
+            .trim_matches(['[', ']']);
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url
+                .port()
+                .is_some_and(|port| !matches!((url.scheme(), port), ("http", 80) | ("https", 443)))
+        {
+            return Err(error("Недопустимый адрес изображения хаба"));
+        }
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| error("Недопустимый порт изображения"))?;
+        let addresses = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| error("Хост изображения не ответил"))??;
+        let addresses: Vec<_> = addresses
+            .filter(|addr| {
+                let ip = addr.ip().to_canonical();
+                !crate::rate_limit::is_private_or_local_ip(ip)
+                    && !ip.is_multicast()
+                    && match ip {
+                        IpAddr::V4(ip) => !matches!(
+                            ip.octets(),
+                            [0, ..]
+                                | [100, 64..=127, ..]
+                                | [192, 0, 0, _]
+                                | [198, 18..=19, ..]
+                                | [240..=255, ..]
+                        ),
+                        IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+                    }
+            })
+            .collect();
+        if addresses.is_empty() {
+            return Err(error("Для изображения хаба нужен публичный адрес"));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host, &addresses)
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .map_err(|e| error(&e.to_string()))?;
+        let mut response = client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| error(&e.to_string()))?;
+        const LIMIT: usize = 512 * 1024;
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| error(&e.to_string()))? {
+            if data.len() + chunk.len() > LIMIT {
+                return Err(error("Изображение хаба больше 512 КиБ"));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
+    }
+
+    pub async fn fetch_avatar(
+        &self,
+        hub: &str,
+        nick: &str,
+        hash: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let tth = hash.parse::<dc_proto::TthValue>()?;
+        let bytes = self.fetch_peer(hub, nick, format!("TTH/{hash}")).await?;
+        if dc_proto::merkle::compute_subtree_root(&bytes) != tth {
+            return Err(CoreError::Transfer(
+                "Контрольная сумма аватара не совпала".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
     pub fn preview_own_filelist(&self) -> Result<String, CoreError> {
         let tree = build_own_filelist(&self.storage)?;
         let label = "Моя шара".to_string();
@@ -438,18 +692,21 @@ impl DcEngineHandle {
         failover_urls: Vec<String>,
     ) -> Result<(), CoreError> {
         let trimmed = url.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(CoreError::Hub("empty hub URL".into()));
-        }
+        dc_proto::HubUrl::parse(&trimmed)?;
+        let mut st = self.state.write();
         let cfg = {
-            let mut st = self.state.write();
-            if st.hub_txs.contains_key(&trimmed) {
+            if st
+                .hub_txs
+                .get(&trimmed)
+                .is_some_and(|sender| !sender.is_closed())
+            {
                 return Ok(());
             }
             let (_, share_bytes) = self.storage.share_stats().unwrap_or((0, 0));
             let fav = st.favorites.hubs.iter().find(|f| f.address == trimmed);
             let pid = Pid::from_str(&st.config.pid).unwrap_or_else(|_| Pid::generate());
             let hub_cfg = HubConfig {
+                transfers: self.transfers.clone(),
                 url: trimmed.clone(),
                 failover_urls,
                 nick: fav
@@ -467,7 +724,14 @@ impl DcEngineHandle {
                 encoding: fav
                     .filter(|f| !f.encoding.is_empty())
                     .map(|f| f.encoding.clone())
-                    .unwrap_or_else(|| st.config.default_nmdc_encoding.clone()),
+                    .unwrap_or_else(|| {
+                        let label = &st.config.default_nmdc_encoding;
+                        if st.config.detect_nmdc_encoding && label.eq_ignore_ascii_case("UTF-8") {
+                            "auto".into()
+                        } else {
+                            label.clone()
+                        }
+                    }),
                 pid,
                 max_line_bytes: st.config.max_queued_protocol_bytes,
                 allow_private_peers: st.config.allow_private_peers,
@@ -481,6 +745,11 @@ impl DcEngineHandle {
                     connected: false,
                     users: Vec::new(),
                     messages: Vec::new(),
+                    commands: Vec::new(),
+                    image_url: String::new(),
+                    topic: String::new(),
+                    avatar_extension: false,
+                    nmdc_tls: false,
                 });
             hub_cfg
         };
@@ -503,26 +772,58 @@ impl DcEngineHandle {
             self.events.clone(),
             on_dht_peer,
         );
-        self.state.write().hub_txs.insert(trimmed, tx);
+        st.hub_txs.insert(trimmed, tx);
         Ok(())
     }
 
     pub async fn disconnect_hub(&self, url: &str) {
-        let tx = self.state.write().hub_txs.remove(url);
+        let tx = {
+            let mut state = self.state.write();
+            state.hubs.remove(url);
+            state.hub_txs.remove(url)
+        };
         if let Some(tx) = tx {
             let _ = tx.send(HubCommand::Disconnect).await;
         }
-        self.state.write().hubs.remove(url);
     }
 
     pub async fn send_hub_message(&self, hub_url: &str, text: &str) -> Result<(), CoreError> {
         let tx = self.state.read().hub_txs.get(hub_url).cloned();
         if let Some(tx) = tx {
-            let _ = tx.send(HubCommand::Say(text.to_string())).await;
-            Ok(())
+            tx.send(HubCommand::Say(text.to_string()))
+                .await
+                .map_err(|_| CoreError::Hub(format!("hub disconnected: {hub_url}")))
         } else {
             Err(CoreError::Hub(format!("hub not connected: {hub_url}")))
         }
+    }
+
+    pub async fn run_user_command(
+        &self,
+        hub: &str,
+        nick: String,
+        label: String,
+        answers: Vec<String>,
+    ) -> Result<(), CoreError> {
+        let tx = self
+            .state
+            .read()
+            .hub_txs
+            .get(hub)
+            .cloned()
+            .ok_or_else(|| CoreError::Hub("Хаб отключён".into()))?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tx.send(HubCommand::RunUserCommand {
+            label,
+            nick,
+            answers,
+            reply,
+        })
+        .await
+        .map_err(|_| CoreError::Hub("Хаб отключён".into()))?;
+        result
+            .await
+            .map_err(|_| CoreError::Hub("Хаб отключён".into()))?
     }
 
     pub async fn send_pm(
@@ -533,26 +834,35 @@ impl DcEngineHandle {
     ) -> Result<(), CoreError> {
         let tx = self.state.read().hub_txs.get(hub_url).cloned();
         if let Some(tx) = tx {
-            let _ = tx
-                .send(HubCommand::PrivateMessage {
-                    target: target.to_string(),
-                    message: message.to_string(),
-                })
-                .await;
-            Ok(())
+            tx.send(HubCommand::PrivateMessage {
+                target: target.to_string(),
+                message: message.to_string(),
+            })
+            .await
+            .map_err(|_| CoreError::Hub(format!("hub disconnected: {hub_url}")))
         } else {
             Err(CoreError::Hub(format!("hub not connected: {hub_url}")))
         }
     }
 
     pub async fn search(&self, query: SearchQuery) {
+        self.search_on_hub(query, None).await;
+    }
+
+    pub async fn search_on_hub(&self, query: SearchQuery, hub: Option<&str>) {
         let token = if query.token.is_empty() {
             format!("{}", Utc::now().timestamp_millis())
         } else {
             query.token.clone()
         };
-        let txs: Vec<mpsc::Sender<HubCommand>> =
-            self.state.read().hub_txs.values().cloned().collect();
+        let txs: Vec<mpsc::Sender<HubCommand>> = self
+            .state
+            .read()
+            .hub_txs
+            .iter()
+            .filter(|(url, _)| hub.map_or(true, |selected| selected == url.as_str()))
+            .map(|(_, sender)| sender.clone())
+            .collect();
         for tx in txs {
             let _ = tx
                 .send(HubCommand::Search {
@@ -562,7 +872,7 @@ impl DcEngineHandle {
                 })
                 .await;
         }
-        if let Some(tth) = query.tth {
+        if let Some(tth) = query.tth.filter(|_| hub.is_none()) {
             let dht_opt = self.dht.read().clone();
             if let Some(dht) = dht_opt {
                 dht.find_file(tth, token).await;
@@ -580,18 +890,7 @@ impl DcEngineHandle {
             .name
             .clone()
             .unwrap_or_else(|| format!("{}.bin", m.tth.to_base32()));
-        let download_dir = self.state.read().config.download_dir.clone();
-        let target_path = Path::new(&download_dir).join(&file_name);
-        let temp_path = self.paths.incomplete_dir.join(format!("{file_name}.dctmp"));
-        self.storage.upsert_queue_item(&QueueItemRecord {
-            tth: m.tth.to_base32(),
-            target_path: target_path.to_string_lossy().into_owned(),
-            temp_path: temp_path.to_string_lossy().into_owned(),
-            size: m.size.unwrap_or(0),
-            priority: 3,
-            added_at: Utc::now().timestamp(),
-            completed_segments: Vec::new(),
-        })?;
+        self.add_queue_item(&m.tth.to_base32(), &file_name, m.size.unwrap_or(0))?;
         self.search(SearchQuery {
             tth: Some(m.tth.to_base32()),
             ..Default::default()
@@ -602,10 +901,29 @@ impl DcEngineHandle {
 
     pub fn add_queue_item(&self, tth: &str, file_name: &str, size: u64) -> Result<(), CoreError> {
         let download_dir = self.state.read().config.download_dir.clone();
-        let target_path = Path::new(&download_dir).join(file_name);
-        let temp_path = self.paths.incomplete_dir.join(format!("{file_name}.dctmp"));
-        self.storage.upsert_queue_item(&QueueItemRecord {
-            tth: tth.to_string(),
+        self.add_queue_item_in(tth, file_name, size, Path::new(&download_dir))
+    }
+
+    pub fn add_queue_item_in(
+        &self,
+        tth: &str,
+        file_name: &str,
+        size: u64,
+        directory: &Path,
+    ) -> Result<(), CoreError> {
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains(['/', '\\', ':', '\0'])
+        {
+            return Err(CoreError::Transfer("invalid download file name".into()));
+        }
+        let tth = dc_proto::TthValue::from_str(tth)?.to_base32();
+        let target_path = directory.join(file_name);
+        let temp_path =
+            Path::new(&self.state.read().config.incomplete_dir).join(format!("{tth}.dctmp"));
+        self.storage.insert_queue_item(&QueueItemRecord {
+            tth,
             target_path: target_path.to_string_lossy().into_owned(),
             temp_path: temp_path.to_string_lossy().into_owned(),
             size,
@@ -653,9 +971,23 @@ impl DcEngineHandle {
 
     pub async fn refresh_hublists(&self) -> (usize, Vec<String>) {
         let urls = self.state.read().config.hublist_servers.clone();
-        let (entries, errors) = fetch_hublists(&urls).await;
+        let (entries, mut errors) = fetch_hublists(&urls).await;
         let count = entries.len();
-        self.state.write().public_hubs = entries;
+        if count > 0 {
+            let path = self.paths.hublists_dir.join("catalog.json");
+            match serde_json::to_vec(&entries) {
+                Ok(data) => {
+                    let temporary = path.with_extension("tmp");
+                    if let Err(error) = std::fs::write(&temporary, data)
+                        .and_then(|()| std::fs::rename(temporary, path))
+                    {
+                        errors.push(format!("Не удалось сохранить каталог: {error}"));
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+            self.state.write().public_hubs = entries;
+        }
         (count, errors)
     }
 
@@ -667,15 +999,78 @@ impl DcEngineHandle {
     pub fn add_favorite_hub(&self, hub: FavoriteHub) -> Result<(), CoreError> {
         let mut st = self.state.write();
         if !st.favorites.hubs.iter().any(|h| h.address == hub.address) {
-            st.favorites.hubs.push(hub);
+            let mut favorites = st.favorites.clone();
+            favorites.hubs.push(hub);
+            favorites.save(&self.paths.favorites_file)?;
+            st.favorites = favorites;
         }
-        st.favorites.save(&self.paths.favorites_file)?;
+        Ok(())
+    }
+
+    pub fn favorite_users(&self) -> Vec<dc_storage::FavoriteUser> {
+        self.state.read().favorites.users.clone()
+    }
+
+    pub fn toggle_favorite_user(&self, hub: &str, user: &OnlineUser) -> Result<(), CoreError> {
+        let mut state = self.state.write();
+        let mut favorites = state.favorites.clone();
+        if let Some(index) = favorites.users.iter().position(|f| {
+            f.hub_url == hub
+                && if f.cid.is_empty() {
+                    f.nick == user.nick
+                } else {
+                    f.cid == user.cid
+                }
+        }) {
+            favorites.users.remove(index);
+        } else {
+            favorites.users.push(dc_storage::FavoriteUser {
+                nick: user.nick.clone(),
+                cid: user.cid.clone(),
+                hub_url: hub.to_owned(),
+                ..Default::default()
+            });
+        }
+        favorites.save(&self.paths.favorites_file)?;
+        state.favorites = favorites;
+        Ok(())
+    }
+
+    pub fn grant_upload_slot(&self, user: &OnlineUser) -> Result<(), CoreError> {
+        let ip = user
+            .ip
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| CoreError::Transfer("Хаб не сообщил IP участника".into()))?;
+        let identity = if user.sid.is_some() {
+            if user.cid.is_empty() {
+                return Err(CoreError::Transfer("Хаб не сообщил CID участника".into()));
+            }
+            format!("adc:{}:{ip}", user.cid)
+        } else {
+            format!("nmdc:{}:{ip}", user.nick)
+        };
+        self.transfers.grant_upload_slot(identity);
+        Ok(())
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.state.read().config.clone()
+    }
+
+    pub fn remove_favorite_hub(&self, address: &str) -> Result<(), CoreError> {
+        let mut state = self.state.write();
+        let mut favorites = state.favorites.clone();
+        favorites.hubs.retain(|hub| hub.address != address);
+        favorites.save(&self.paths.favorites_file)?;
+        state.favorites = favorites;
         Ok(())
     }
 
     pub fn save_config(&self, config: AppConfig) -> Result<(), CoreError> {
+        let mut state = self.state.write();
         config.save(&self.paths.config_file)?;
-        self.state.write().config = config;
+        self.transfers.set_upload_slots(config.slots);
+        state.config = config;
         Ok(())
     }
 

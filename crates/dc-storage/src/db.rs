@@ -238,6 +238,27 @@ impl Storage {
         Ok(rows)
     }
 
+    pub fn shared_files_by_tth(&self, tth: &str) -> Result<Vec<HashedFileRecord>, StorageError> {
+        self.keep_shared_files(self.lookup_by_tth(tth)?)
+    }
+
+    pub fn shared_files(&self) -> Result<Vec<HashedFileRecord>, StorageError> {
+        self.keep_shared_files(self.all_hashed_files()?)
+    }
+
+    fn keep_shared_files(
+        &self,
+        mut files: Vec<HashedFileRecord>,
+    ) -> Result<Vec<HashedFileRecord>, StorageError> {
+        let roots = self.list_share_roots()?;
+        files.retain(|file| {
+            roots
+                .iter()
+                .any(|root| Path::new(&file.path).starts_with(&root.real_path))
+        });
+        Ok(files)
+    }
+
     pub fn all_hashed_files(&self) -> Result<Vec<HashedFileRecord>, StorageError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
@@ -349,6 +370,31 @@ impl Storage {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn set_queue_priority(&self, tth: &str, priority: i32) -> Result<usize, StorageError> {
+        Ok(self.conn.lock().execute(
+            "UPDATE queue_items SET priority = ?1 WHERE tth = ?2",
+            params![priority, tth],
+        )?)
+    }
+
+    pub fn insert_queue_item(&self, item: &QueueItemRecord) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO queue_items(tth, target_path, temp_path, size, priority, added_at, completed_segments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                item.tth,
+                item.target_path,
+                item.temp_path,
+                item.size as i64,
+                item.priority,
+                item.added_at,
+                item.completed_segments
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_queue_item(&self, item: &QueueItemRecord) -> Result<(), StorageError> {

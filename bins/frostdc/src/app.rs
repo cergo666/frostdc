@@ -1,160 +1,931 @@
-//! Main `egui` application state coordinating non-blocking views with `DcEngineHandle`.
+use crate::{models, settings, MainWindow};
+use anyhow::{ensure, Context, Result};
+use dc_core::{DcEngineHandle, EngineSnapshot, SearchQuery};
+use dc_storage::{DirectoryNode, FavoriteHub};
+use slint::{ComponentHandle, Model, Timer, TimerMode};
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::mpsc, time::Duration};
 
-use crate::theme;
-use crate::views;
-use dc_core::{DcEngineHandle, EngineSnapshot};
-use dc_storage::AppConfig;
-use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActiveTab {
-    Hubs,
-    Hublist,
-    Search,
-    Filelists,
-    Transfers,
-    Settings,
+type Chat = (String, String);
+enum Event {
+    Notice(String),
+    Connected(String),
+    Catalog(usize, Vec<String>),
+    Failed(Chat, String, String),
+    List(String, bool),
+    Avatar(String, Vec<u8>, bool),
+    HubImage(Option<(String, Vec<u8>)>),
+    AutoAvatar(Option<(String, Vec<u8>)>),
+    PeerResult(Box<Event>),
 }
 
-pub struct DcApp {
+struct PendingUserCommand {
+    hub: String,
+    nick: String,
+    label: String,
+    prompts: Vec<String>,
+    answers: Vec<String>,
+}
+
+pub struct State {
     pub engine: DcEngineHandle,
-    pub rt: tokio::runtime::Handle,
-    pub active_tab: ActiveTab,
     pub snapshot: EngineSnapshot,
-    last_refresh: Instant,
-
-    // Quick connect bar
-    pub connect_input: String,
-    pub status_banner: String,
-
-    // Hub view state
-    pub selected_hub_url: Option<String>,
-    pub chat_input: String,
-    pub user_filter: String,
-
-    // Hublist view state
-    pub hublist_filter: String,
-    pub hublist_loading: bool,
-
-    // Search view state
-    pub search_input: String,
-    pub search_only_free: bool,
-    pub search_filter: String,
-
-    // Filelist view state
-    pub selected_filelist: Option<String>,
-    pub selected_filelist_path: Vec<String>,
-    pub filelist_filter: String,
-
-    // Settings editor draft
-    pub config_draft: AppConfig,
-    pub share_dir_input: String,
-    pub share_vname_input: String,
-    pub legacy_dir_input: String,
-    pub dark_theme: bool,
+    pub read: HashMap<String, i64>,
+    pub searched: bool,
+    pub avatars: HashMap<String, slint::Image>,
+    attempted_images: std::collections::HashSet<String>,
+    attempted_avatars: std::collections::HashSet<String>,
+    image_pending: bool,
+    manual_peer_jobs: usize,
+    avatar_job: Option<tokio::task::JoinHandle<()>>,
+    pub muted: std::collections::HashSet<Chat>,
+    drafts: HashMap<Chat, String>,
+    files: HashMap<String, DirectoryNode>,
+    path: Vec<String>,
+    history: Vec<String>,
+    tx: mpsc::Sender<Event>,
+    clipboard: Option<arboard::Clipboard>,
+    pending_command: Option<PendingUserCommand>,
 }
 
-impl DcApp {
-    pub fn new(engine: DcEngineHandle, rt: tokio::runtime::Handle) -> Self {
-        let snapshot = engine.snapshot();
-        let config_draft = snapshot.config.clone();
-        let dark_theme = config_draft.dark_theme;
-        Self {
-            engine,
-            rt,
-            active_tab: ActiveTab::Hubs,
-            snapshot,
-            last_refresh: Instant::now(),
-            connect_input: String::new(),
-            status_banner: String::new(),
-            selected_hub_url: None,
-            chat_input: String::new(),
-            user_filter: String::new(),
-            hublist_filter: String::new(),
-            hublist_loading: false,
-            search_input: String::new(),
-            search_only_free: false,
-            search_filter: String::new(),
-            selected_filelist: None,
-            selected_filelist_path: Vec::new(),
-            filelist_filter: String::new(),
-            config_draft,
-            share_dir_input: String::new(),
-            share_vname_input: String::new(),
-            legacy_dir_input: dc_storage::AppPaths::detect_legacy_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            dark_theme,
-        }
-    }
+fn chat_key(ui: &MainWindow) -> Chat {
+    (ui.get_hub().to_string(), ui.get_recipient().to_string())
+}
 
-    pub fn refresh_snapshot(&mut self) {
-        self.snapshot = self.engine.snapshot();
-        if self.selected_hub_url.is_none() {
-            if let Some(first) = self.snapshot.hubs.first() {
-                self.selected_hub_url = Some(first.url.clone());
+impl State {
+    pub fn current_dir(&self, ui: &MainWindow) -> Option<&DirectoryNode> {
+        models::directory(self.files.get(ui.get_list_name().as_str())?, &self.path)
+    }
+    fn switch_chat(&mut self, ui: &MainWindow, url: &str, recipient: &str) {
+        self.drafts.insert(chat_key(ui), ui.get_draft().to_string());
+        ui.set_menu_open(false);
+        ui.set_hub(url.into());
+        ui.set_recipient(recipient.into());
+        ui.set_draft(self.drafts.remove(&chat_key(ui)).unwrap_or_default().into());
+        ui.set_chat_filter("".into());
+        ui.set_user_filter("".into());
+    }
+    fn navigate(&mut self, ui: &MainWindow, page: i32) {
+        if page != ui.get_page() {
+            ui.set_page(page);
+            ui.set_filter("".into());
+            ui.set_sort(if page < 2 { 1 } else { -1 });
+            ui.set_notice("".into());
+        }
+        models::render(ui, self);
+    }
+    fn event(&mut self, ui: &MainWindow, event: Event) -> Result<()> {
+        match event {
+            Event::Notice(message) => ui.set_notice(message.into()),
+            Event::Connected(url) => {
+                self.switch_chat(ui, &url, "");
+                self.snapshot = self.engine.snapshot();
+                self.navigate(ui, 2);
+                let mut c = self.engine.config();
+                c.recent_hubs.retain(|entry| entry != &url);
+                c.recent_hubs.insert(0, url);
+                c.recent_hubs.truncate(8);
+                ui.set_recent(models::strings(
+                    std::iter::once("Недавние".to_owned()).chain(c.recent_hubs.clone()),
+                ));
+                self.engine.save_config(c)?;
+            }
+            Event::Catalog(count, errors) => {
+                ui.set_busy(false);
+                ui.set_notice(
+                    if count == 0 {
+                        format!(
+                            "Каталог не обновлён. {}",
+                            errors
+                                .first()
+                                .map(String::as_str)
+                                .unwrap_or("Источники не вернули хабов.")
+                        )
+                    } else {
+                        format!(
+                            "Обновлено в {}  ·  Получено хабов: {}  ·  Ошибок источников: {}",
+                            chrono::Local::now().format("%H:%M"),
+                            count,
+                            errors.len()
+                        )
+                    }
+                    .into(),
+                );
+            }
+            Event::Failed(key, text, error) => {
+                if key == chat_key(ui) {
+                    ui.set_draft(format!("{text} {}", ui.get_draft()).trim_end().into());
+                } else {
+                    self.drafts
+                        .entry(key)
+                        .or_default()
+                        .insert_str(0, &format!("{text} "));
+                }
+                ui.set_notice(error.into());
+            }
+            Event::PeerResult(result) => {
+                self.manual_peer_jobs = self.manual_peer_jobs.saturating_sub(1);
+                self.event(ui, *result)?;
+            }
+            Event::HubImage(image) => {
+                self.image_pending = false;
+                if let Some((key, bytes)) = image {
+                    let _ = self.event(ui, Event::Avatar(key, bytes, false));
+                }
+            }
+            Event::AutoAvatar(image) => {
+                self.avatar_job = None;
+                if let Some((key, bytes)) = image {
+                    let _ = self.event(ui, Event::Avatar(key, bytes, false));
+                }
+            }
+            Event::Avatar(hash, bytes, report) => {
+                let mut reader =
+                    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+                ensure!(
+                    matches!(
+                        reader.format(),
+                        Some(
+                            image::ImageFormat::Png
+                                | image::ImageFormat::Jpeg
+                                | image::ImageFormat::Gif
+                                | image::ImageFormat::WebP
+                                | image::ImageFormat::Bmp
+                                | image::ImageFormat::Ico
+                        )
+                    ),
+                    "Неподдерживаемый формат аватара"
+                );
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(512);
+                limits.max_image_height = Some(512);
+                limits.max_alloc = Some(4 * 1024 * 1024);
+                reader.limits(limits);
+                let rgba = reader.decode()?.thumbnail(96, 96).to_rgba8();
+                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                );
+                if self.avatars.len() >= 256 {
+                    self.avatars.clear();
+                }
+                self.avatars.insert(hash, slint::Image::from_rgba8(pixels));
+                if report {
+                    ui.set_notice("Аватар получен".into());
+                }
+            }
+            Event::List(name, open) => {
+                self.files = self.engine.loaded_filelists().into_iter().collect();
+                let mut names: Vec<_> = self.files.keys().cloned().collect();
+                names.sort();
+                ui.set_lists(models::strings(names));
+                if open {
+                    self.navigate(ui, 5);
+                    ui.set_list_name(name.into());
+                    self.path.clear();
+                    ui.set_folder("/".into());
+                }
+                ui.set_notice("Файллист получен".into());
             }
         }
-        self.last_refresh = Instant::now();
+        Ok(())
+    }
+    fn copy(&mut self, text: String) -> Result<()> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(arboard::Clipboard::new()?);
+        }
+        self.clipboard.as_mut().unwrap().set_text(text)?;
+        Ok(())
+    }
+
+    fn member_action(&mut self, ui: &MainWindow, command: &str, key: &str) -> Result<()> {
+        let hub = ui.get_hub().to_string();
+        let user = self
+            .snapshot
+            .hubs
+            .iter()
+            .find(|h| h.url == hub)
+            .and_then(|h| h.users.iter().find(|u| models::member_key(u) == key))
+            .context("Пользователь покинул хаб")?;
+        let nick = user.nick.clone();
+        let cid = user.cid.clone();
+        let ip = user.ip.clone();
+        match command {
+            "pm" => self.switch_chat(ui, &hub, &nick),
+            "mention" => {
+                self.switch_chat(ui, &hub, "");
+                ui.set_draft(format!("{}{nick}, ", ui.get_draft()).into());
+            }
+            "favorite-user" => self.engine.toggle_favorite_user(&hub, user)?,
+            "grant-slot" => {
+                self.engine.grant_upload_slot(user)?;
+                ui.set_notice(format!("Дополнительный слот для {nick} выдан на час").into());
+            }
+            "mute" => {
+                let key = (hub, nick);
+                let mut config = self.engine.config();
+                if let Some(index) = config.ignored_users.iter().position(|entry| entry == &key) {
+                    config.ignored_users.remove(index);
+                } else {
+                    config.ignored_users.push(key);
+                }
+                self.engine.save_config(config.clone())?;
+                self.muted = config.ignored_users.into_iter().collect();
+            }
+            "get-list" | "browse-list" | "get-avatar" => {
+                let hash = user.avatar_tth.clone();
+                if let Some(task) = self.avatar_job.take() {
+                    task.abort();
+                }
+
+                let engine = self.engine.clone();
+                let tx = self.tx.clone();
+                let open = command == "browse-list";
+                let avatar = command == "get-avatar";
+                let label = DcEngineHandle::peer_filelist_label(&hub, &nick);
+                if open && self.files.contains_key(&label) {
+                    return self.event(ui, Event::List(label, true));
+                }
+                ui.set_notice(
+                    if avatar {
+                        "Запрос аватара…"
+                    } else {
+                        "Запрос файллиста…"
+                    }
+                    .into(),
+                );
+                self.manual_peer_jobs += 1;
+                tokio::spawn(async move {
+                    let result = if avatar {
+                        engine
+                            .fetch_avatar(&hub, &nick, &hash)
+                            .await
+                            .map(|bytes| Event::Avatar(hash, bytes, true))
+                    } else if open {
+                        engine
+                            .browse_peer_filelist(&hub, &nick)
+                            .await
+                            .map(|name| Event::List(name, true))
+                    } else {
+                        engine
+                            .fetch_peer_filelist(&hub, &nick)
+                            .await
+                            .map(|name| Event::List(name, open))
+                    };
+                    let result = result.unwrap_or_else(|e| Event::Notice(e.to_string()));
+                    let _ = tx.send(Event::PeerResult(Box::new(result)));
+                });
+            }
+            _ => {
+                let text = match command {
+                    "nick" => nick,
+                    "cid" => cid,
+                    "ip" => ip,
+                    _ => format!(
+                        "{nick}\n{hub}\n{}\n{} · {} слотов\nCID {cid}\nIP {ip}  {}",
+                        user.description,
+                        models::format_bytes(user.share_bytes),
+                        user.slots,
+                        user.country
+                    ),
+                };
+                ensure!(!text.is_empty(), "Хаб не передал эти сведения");
+                self.copy(text)?;
+                ui.set_notice("Скопировано".into());
+            }
+        }
+        Ok(())
+    }
+    fn load_visible_images(&mut self, ui: &MainWindow) {
+        if ui.get_show_hub_images() && !self.image_pending && self.attempted_images.len() < 128 {
+            let from_catalog = self
+                .snapshot
+                .public_hubs
+                .iter()
+                .filter(|_| ui.get_page() <= 1)
+                .take(24)
+                .map(|hub| hub.image_url.as_str());
+            let next = self
+                .snapshot
+                .hubs
+                .iter()
+                .map(|hub| hub.image_url.as_str())
+                .chain(from_catalog)
+                .find(|url| !url.is_empty() && !self.attempted_images.contains(*url));
+            if let Some(url) = next.map(str::to_owned) {
+                self.attempted_images.insert(url.clone());
+                self.image_pending = true;
+                let (engine, tx) = (self.engine.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let bytes = engine.fetch_hub_image(&url).await.ok();
+                    let _ = tx.send(Event::HubImage(bytes.map(|bytes| (url, bytes))));
+                });
+            }
+        }
+        if !ui.get_auto_user_avatars() || ui.get_page() != 2 || ui.get_menu_open() {
+            return;
+        }
+        if self.manual_peer_jobs > 0
+            || self.avatar_job.is_some()
+            || self.attempted_avatars.len() >= 128
+        {
+            return;
+        }
+        let Some(hub) = self
+            .snapshot
+            .hubs
+            .iter()
+            .find(|hub| hub.url == ui.get_hub().as_str() && hub.connected)
+        else {
+            return;
+        };
+        let next = hub
+            .messages
+            .iter()
+            .rev()
+            .take(32)
+            .filter_map(|msg| hub.users.iter().find(|u| u.nick == msg.from))
+            .chain(
+                hub.users
+                    .iter()
+                    .filter(|u| !u.avatar_tth.is_empty())
+                    .take(28),
+            )
+            .find(|u| {
+                !u.avatar_tth.is_empty()
+                    && !self.attempted_avatars.contains(&u.avatar_tth)
+                    && !self.avatars.contains_key(&u.avatar_tth)
+            });
+        if let Some(user) = next {
+            let (url, nick, hash) = (hub.url.clone(), user.nick.clone(), user.avatar_tth.clone());
+            self.attempted_avatars.insert(hash.clone());
+            let (engine, tx) = (self.engine.clone(), self.tx.clone());
+            self.avatar_job = Some(tokio::spawn(async move {
+                let image = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    engine.fetch_avatar(&url, &nick, &hash),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|bytes| (hash, bytes));
+                let _ = tx.send(Event::AutoAvatar(image));
+            }));
+        }
+    }
+
+    fn advance_user_command(&mut self, ui: &MainWindow) {
+        let Some(command) = &self.pending_command else {
+            return;
+        };
+        if let Some(prompt) = command.prompts.get(command.answers.len()) {
+            ui.set_command_prompt_label(command.label.clone().into());
+            ui.set_command_prompt_question(prompt.clone().into());
+            ui.set_command_prompt_value("".into());
+            ui.set_command_prompt_open(true);
+            return;
+        }
+        let Some(command) = self.pending_command.take() else {
+            return;
+        };
+        ui.set_command_prompt_open(false);
+        let engine = self.engine.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = engine
+                .run_user_command(&command.hub, command.nick, command.label, command.answers)
+                .await;
+            let _ = tx.send(Event::Notice(match result {
+                Ok(()) => "Команда отправлена".to_owned(),
+                Err(error) => error.to_string(),
+            }));
+        });
+    }
+
+    fn action(&mut self, ui: &MainWindow, command: &str, value: &str) -> Result<()> {
+        let value = value.trim();
+        let engine = self.engine.clone();
+        let tx = self.tx.clone();
+        match command {
+            "grant-slot" | "get-list" | "browse-list" | "get-avatar" | "pm" | "mention"
+            | "favorite-user" | "mute" | "nick" | "cid" | "ip" | "info" => {
+                self.member_action(ui, command, value)?;
+            }
+            "hub-user-command" => {
+                let hub = ui.get_hub().to_string();
+                let nick = ui.get_member().title.to_string();
+                let command = self
+                    .snapshot
+                    .hubs
+                    .iter()
+                    .find(|h| h.url == hub && h.connected)
+                    .and_then(|h| h.commands.iter().find(|command| command.label == value))
+                    .context("Команда хаба больше недоступна")?;
+                self.pending_command = Some(PendingUserCommand {
+                    hub,
+                    nick,
+                    label: command.label.clone(),
+                    prompts: command.prompts.clone(),
+                    answers: Vec::new(),
+                });
+                self.advance_user_command(ui);
+            }
+            "command-answer" => {
+                if let Some(command) = &mut self.pending_command {
+                    command
+                        .answers
+                        .push(ui.get_command_prompt_value().to_string());
+                    self.advance_user_command(ui);
+                }
+            }
+            "command-cancel" => {
+                self.pending_command = None;
+                ui.set_command_prompt_open(false);
+            }
+            "connect" => {
+                ensure!(!value.is_empty(), "Введите адрес хаба или magnet-ссылку");
+                let url = value.to_owned();
+                if url.starts_with("magnet:?") {
+                    tokio::spawn(async move {
+                        let message = match engine.add_magnet(&url).await {
+                            Ok(_) => "Файл в очереди".into(),
+                            Err(e) => e.to_string(),
+                        };
+                        let _ = tx.send(Event::Notice(message));
+                    });
+                } else {
+                    dc_proto::HubUrl::parse(&url)?;
+                    let backups = self
+                        .snapshot
+                        .favorites
+                        .iter()
+                        .find(|f| f.address == url)
+                        .map(|h| h.failover_addresses.clone())
+                        .unwrap_or_default();
+                    tokio::spawn(async move {
+                        let event = match engine.connect_hub(&url, backups).await {
+                            Ok(()) => Event::Connected(url),
+                            Err(e) => Event::Notice(e.to_string()),
+                        };
+                        let _ = tx.send(event);
+                    });
+                }
+            }
+            "hub" => {
+                self.switch_chat(ui, value, "");
+                self.navigate(ui, 2);
+            }
+            "disconnect" => {
+                let url = value.to_owned();
+                tokio::spawn(async move {
+                    engine.disconnect_hub(&url).await;
+                });
+            }
+            "public" => self.switch_chat(ui, &ui.get_hub(), ""),
+            "send" => {
+                ensure!(
+                    !value.is_empty() && ui.get_online(),
+                    "Для отправки нужны подключение и текст"
+                );
+                let key = chat_key(ui);
+                let text = value.to_owned();
+                ui.set_draft("".into());
+                tokio::spawn(async move {
+                    let sent = if key.1.is_empty() {
+                        engine.send_hub_message(&key.0, &text).await
+                    } else {
+                        engine.send_pm(&key.0, &key.1, &text).await
+                    };
+                    if let Err(e) = sent {
+                        let _ = tx.send(Event::Failed(key, text, e.to_string()));
+                    }
+                });
+            }
+            "attach" | "drop" => {
+                if let Some(path) = if command == "drop" {
+                    Some(std::path::PathBuf::from(value))
+                } else {
+                    rfd::FileDialog::new().pick_file()
+                } {
+                    let link = engine.add_temp_chat_share(&path, &ui.get_hub())?;
+                    ui.set_draft(
+                        format!("{} {}", ui.get_draft(), link.to_uri())
+                            .trim_start()
+                            .into(),
+                    );
+                }
+            }
+            "refresh" if !ui.get_busy() => {
+                ui.set_busy(true);
+                tokio::spawn(async move {
+                    let (count, errors) = engine.refresh_hublists().await;
+                    let _ = tx.send(Event::Catalog(count, errors));
+                });
+            }
+            "favorite" => {
+                ensure!(!value.is_empty(), "Введите адрес хаба в верхней строке");
+                dc_proto::HubUrl::parse(value)?;
+                engine.add_favorite_hub(FavoriteHub {
+                    name: value.to_owned(),
+                    address: value.to_owned(),
+                    ..Default::default()
+                })?;
+                ui.set_notice("Хаб сохранён".into());
+            }
+            "search" => {
+                ensure!(!value.is_empty(), "Введите поисковый запрос");
+                let tth = value
+                    .to_ascii_uppercase()
+                    .parse::<dc_proto::TthValue>()
+                    .ok()
+                    .map(|t| t.to_base32());
+                let target = ui.get_search_hub().to_string();
+                let target = (!target.is_empty() && target != "Все хабы").then_some(target);
+                ensure!(
+                    self.snapshot
+                        .hubs
+                        .iter()
+                        .any(|h| h.connected && target.as_ref().is_none_or(|url| url == &h.url))
+                        || (target.is_none() && tth.is_some() && self.snapshot.dht_nodes > 0),
+                    "Для этого запроса подключитесь к хабу"
+                );
+                let query = SearchQuery {
+                    text: if tth.is_some() {
+                        String::new()
+                    } else {
+                        value.to_owned()
+                    },
+                    tth,
+                    ..Default::default()
+                };
+                self.history.retain(|q| q != value);
+                self.history.insert(0, value.to_owned());
+                self.history.truncate(16);
+                ui.set_history(models::strings(
+                    std::iter::once("История".to_owned()).chain(self.history.clone()),
+                ));
+                ui.set_notice("".into());
+                ui.set_filter("".into());
+                self.searched = true;
+                engine.clear_search_results();
+                self.snapshot.search_results.clear();
+                tokio::spawn(async move {
+                    engine.search_on_hub(query, target.as_deref()).await;
+                });
+            }
+            "clear" => {
+                engine.clear_search_results();
+                self.snapshot.search_results.clear();
+                self.searched = false;
+                ui.set_query("".into());
+                ui.set_filter("".into());
+            }
+            "layout" => {
+                let mut c = engine.config();
+                c.compact_ui = ui.get_compact();
+                c.show_hub_images = ui.get_show_hub_images();
+                c.auto_user_avatars = ui.get_auto_user_avatars();
+                c.dark_theme = ui.get_dark();
+                c.show_transfer_dock = ui.get_dock();
+                engine.save_config(c)?;
+            }
+            "save" => {
+                engine.save_config(settings::read(ui, engine.config())?)?;
+                ui.set_notice("Настройки сохранены".into());
+            }
+            "reset" => {
+                settings::load(ui, &engine.config());
+                ui.set_notice("".into());
+            }
+            "geo" => {
+                ui.set_notice("Обновление GeoIP…".into());
+                tokio::spawn(async move {
+                    let result = engine
+                        .update_geoip()
+                        .await
+                        .map(|_| "GeoIP обновлена".to_owned())
+                        .unwrap_or_else(|e| e.to_string());
+                    let _ = tx.send(Event::Notice(result));
+                });
+            }
+            "scan" => {
+                engine.refresh_share_async();
+                ui.set_notice("Начато индексирование".into());
+            }
+            "share" | "download" | "incomplete" | "import" => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    let path = dir.to_string_lossy();
+                    match command {
+                        "share" => {
+                            engine.add_share_dir(
+                                dir.file_name().and_then(|v| v.to_str()).unwrap_or("Share"),
+                                &path,
+                            )?;
+                            engine.refresh_share_async();
+                        }
+                        "download" => ui.set_download(path.as_ref().into()),
+                        "incomplete" => ui.set_incomplete(path.as_ref().into()),
+                        _ => {
+                            let report = engine.migrate_legacy(&dir)?;
+                            settings::load(ui, &engine.config());
+                            ui.set_notice(
+                                format!(
+                                    "Импортировано папок: {}, хабов: {}, файлов: {}",
+                                    report.share_dirs_imported,
+                                    report.favorite_hubs_imported,
+                                    report.queue_items_imported
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            "preview" | "open" => {
+                let file = if command == "open" {
+                    let Some(path) = rfd::FileDialog::new()
+                        .add_filter("DC", &["xml", "bz2", "zst", "zstd"])
+                        .pick_file()
+                    else {
+                        return Ok(());
+                    };
+                    Some(path)
+                } else {
+                    None
+                };
+                ui.set_notice("Чтение файллиста…".into());
+                tokio::task::spawn_blocking(move || {
+                    let result = match file {
+                        Some(path) => engine.open_local_filelist(&path),
+                        None => engine.preview_own_filelist(),
+                    };
+                    let _ = tx.send(
+                        result
+                            .map(|name| Event::List(name, true))
+                            .unwrap_or_else(|e| Event::Notice(e.to_string())),
+                    );
+                });
+            }
+            "list" => {
+                ui.set_list_name(value.into());
+                self.path.clear();
+                ui.set_folder("/".into());
+            }
+            "up" => {
+                self.path.pop();
+                ui.set_folder(format!("/{}", self.path.join("/")).into());
+            }
+            "batch" => {
+                let dir = self.current_dir(ui).context("Откройте файллист")?;
+                let count = dir
+                    .files
+                    .iter()
+                    .filter(|f| engine.add_queue_item(&f.tth, &f.name, f.size).is_ok())
+                    .count();
+                ui.set_notice(
+                    format!(
+                        "В очереди: {count}  ·  Пропущено: {}",
+                        dir.files.len() - count
+                    )
+                    .into(),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn row_action(&mut self, ui: &MainWindow, command: &str, index: usize) -> Result<()> {
+        let row = ui.get_rows().row_data(index).context("Список обновился")?;
+        let key = row.key.as_str();
+        let engine = &self.engine;
+        match command {
+            "star" if row.selected => engine.remove_favorite_hub(key)?,
+            "star" => engine.add_favorite_hub(FavoriteHub {
+                name: row.title.to_string(),
+                address: key.into(),
+                ..Default::default()
+            })?,
+            "unshare" => {
+                engine.remove_share_dir(key)?;
+                engine.refresh_share_async();
+            }
+            "remove" => {
+                engine.remove_queue_item(key)?;
+            }
+            "priority" => {
+                engine.storage().set_queue_priority(
+                    key,
+                    match row.tone {
+                        3 => 5,
+                        4.. => 1,
+                        _ => 3,
+                    },
+                )?;
+            }
+            "copy" => {
+                let text = if ui.get_page() < 2 {
+                    key.to_owned()
+                } else {
+                    dc_proto::MagnetLink::new(
+                        key.parse()?,
+                        Some(row.number.parse()?),
+                        Some(row.title.to_string()),
+                    )
+                    .to_uri()
+                };
+                self.copy(text)?;
+                ui.set_notice("Скопировано".into());
+                return Ok(());
+            }
+            "open" if ui.get_page() < 2 => return self.action(ui, "connect", key),
+            "open" if ui.get_page() == 5 && row.selected => {
+                self.path.push(row.title.to_string());
+                ui.set_folder(format!("/{}", self.path.join("/")).into());
+            }
+            "open" if ui.get_page() == 4 && ui.get_transfers_page() == 3 => {
+                let parent = Path::new(key)
+                    .parent()
+                    .filter(|p| p.is_dir())
+                    .context("Папка недоступна")?;
+                let program = if cfg!(windows) {
+                    "explorer.exe"
+                } else if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                };
+                std::process::Command::new(program)
+                    .arg(parent.canonicalize()?)
+                    .spawn()?;
+            }
+            "open" | "save" if matches!(ui.get_page(), 3 | 5) && !key.is_empty() => {
+                let size = row.number.parse()?;
+                if command == "save" {
+                    let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+                        return Ok(());
+                    };
+                    engine.add_queue_item_in(key, &row.title, size, &folder)?;
+                } else {
+                    engine.add_queue_item(key, &row.title, size)?;
+                }
+                ui.set_notice(format!("В очереди: {}", row.title).into());
+            }
+            _ => {}
+        }
+        self.snapshot = engine.snapshot();
+        Ok(())
     }
 }
 
-impl eframe::App for DcApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_refresh.elapsed() >= Duration::from_millis(250) {
-            self.refresh_snapshot();
-        }
-        ctx.request_repaint_after(Duration::from_millis(250));
-
-        // Top toolbar & quick-connect bar
-        egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
-            views::toolbar::show(self, ui, ctx);
-        });
-
-        // Bottom live status bar
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let connected = self.snapshot.hubs.iter().filter(|h| h.connected).count();
-                ui.label(format!("Хабы: {connected}/{}", self.snapshot.hubs.len()));
-                ui.separator();
-                ui.label(format!(
-                    "Шара: {} ({} ф.)",
-                    theme::format_bytes(self.snapshot.share_bytes),
-                    self.snapshot.share_files
-                ));
-                if self.snapshot.hash_progress.active {
-                    ui.separator();
-                    let p = &self.snapshot.hash_progress;
-                    ui.label(format!("Хэширование: {}/{}", p.done_files, p.total_files));
-                }
-                ui.separator();
-                ui.label(format!("DHT: {} узлов", self.snapshot.dht_nodes));
-                ui.separator();
-                ui.label(if self.snapshot.geoip_loaded {
-                    "GeoIP: MMDB ✓"
-                } else {
-                    "GeoIP: загрузка..."
-                });
-                if !self.snapshot.external_ip.is_empty() {
-                    ui.separator();
-                    ui.label(format!("IP: {}", self.snapshot.external_ip));
-                }
-                if !self.status_banner.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(&self.status_banner);
-                    });
-                }
-            });
-        });
-
-        // Main content area
-        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
-            ActiveTab::Hubs => views::hub_view::show(self, ui),
-            ActiveTab::Hublist => views::hublist_view::show(self, ui),
-            ActiveTab::Search => views::search_view::show(self, ui),
-            ActiveTab::Filelists => views::filelist_view::show(self, ui),
-            ActiveTab::Transfers => views::transfers_view::show(self, ui),
-            ActiveTab::Settings => views::settings_view::show(self, ui),
-        });
+fn report(ui: &MainWindow, result: Result<()>) {
+    if let Err(error) = result {
+        ui.set_notice(error.to_string().into());
     }
+}
+
+pub fn run(engine: DcEngineHandle) -> Result<()> {
+    let ui = MainWindow::new()?;
+    let snapshot = engine.snapshot();
+    settings::load(&ui, &snapshot.config);
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_sort(1);
+    ui.set_folder("/".into());
+    ui.set_targets(models::strings(["Все хабы".to_owned()]));
+    ui.set_search_hub("Все хабы".into());
+    let (tx, rx) = mpsc::channel();
+    let mut state = State {
+        muted: snapshot.config.ignored_users.iter().cloned().collect(),
+        snapshot,
+        engine: engine.clone(),
+        read: HashMap::new(),
+        searched: false,
+        avatars: HashMap::new(),
+        attempted_images: Default::default(),
+        attempted_avatars: Default::default(),
+        image_pending: false,
+        manual_peer_jobs: 0,
+        avatar_job: None,
+        drafts: HashMap::new(),
+        files: HashMap::new(),
+        path: vec![],
+        history: vec![],
+        tx,
+        clipboard: None,
+        pending_command: None,
+    };
+    if state.snapshot.public_hubs.is_empty() {
+        state.action(&ui, "refresh", "")?;
+    }
+    for uri in std::env::args()
+        .skip(1)
+        .filter(|s| s.starts_with("magnet:?") || s.contains("://"))
+    {
+        report(&ui, state.action(&ui, "connect", &uri));
+    }
+    models::render(&ui, &state);
+    let state = Rc::new(RefCell::new(state));
+    let weak = ui.as_weak();
+    let shared = state.clone();
+    ui.on_navigate(move |page| shared.borrow_mut().navigate(&weak.unwrap(), page));
+    let weak = ui.as_weak();
+    let shared = state.clone();
+    ui.on_action(move |command, value| {
+        let ui = weak.unwrap();
+        let mut state = shared.borrow_mut();
+        report(&ui, state.action(&ui, &command, &value));
+        models::render(&ui, &state);
+    });
+    let weak = ui.as_weak();
+    ui.on_save_layout(move || weak.unwrap().invoke_action("layout".into(), "".into()));
+    let weak = ui.as_weak();
+    let shared = state.clone();
+    ui.on_row_action(move |cmd, index| {
+        let ui = weak.unwrap();
+        let mut state = shared.borrow_mut();
+        report(&ui, state.row_action(&ui, &cmd, index as usize));
+        models::render(&ui, &state);
+    });
+    let (send, receive) = mpsc::sync_channel(1);
+    let worker = tokio::spawn(async move {
+        loop {
+            if send
+                .try_send(engine.snapshot())
+                .is_err_and(|e| matches!(e, mpsc::TrySendError::Disconnected(_)))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    });
+    let timer = Timer::default();
+    let weak = ui.as_weak();
+    timer.start(TimerMode::Repeated, Duration::from_millis(180), move || {
+        let ui = weak.unwrap();
+        let mut state = state.borrow_mut();
+        if let Ok(mut snapshot) = receive.try_recv() {
+            snapshot.hubs.sort_by(|a, b| a.url.cmp(&b.url));
+            state.snapshot = snapshot;
+            let hub = ui.get_hub();
+            if !state.snapshot.hubs.iter().any(|h| h.url == hub.as_str()) {
+                let url = state
+                    .snapshot
+                    .hubs
+                    .first()
+                    .map(|h| h.url.clone())
+                    .unwrap_or_default();
+                if url != hub.as_str() {
+                    state.switch_chat(&ui, &url, "");
+                }
+            }
+        }
+        for event in rx.try_iter() {
+            report(&ui, state.event(&ui, event));
+        }
+        state.load_visible_images(&ui);
+        if ui.get_page() == 2 {
+            let url = ui.get_hub().to_string();
+            if let Some(ts) = state
+                .snapshot
+                .hubs
+                .iter()
+                .find(|h| h.url == url)
+                .and_then(|h| h.messages.last())
+                .map(|m| m.timestamp)
+            {
+                state.read.insert(url, ts);
+            }
+        }
+        models::render(&ui, &state);
+    });
+    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    let weak = ui.as_weak();
+    let mut ctrl = false;
+    ui.window().on_winit_window_event(move |_, event| {
+        let Some(ui) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
+        match event {
+            WindowEvent::DroppedFile(path) if ui.get_page() == 2 && ui.get_online() => {
+                ui.invoke_action("drop".into(), path.to_string_lossy().as_ref().into());
+            }
+            WindowEvent::ModifiersChanged(mods) => ctrl = mods.state().control_key(),
+            WindowEvent::KeyboardInput { event, .. } if ctrl && event.state.is_pressed() => {
+                use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::KeyL) => ui.invoke_focus_address(),
+                    PhysicalKey::Code(KeyCode::KeyK) => ui.invoke_navigate(3),
+                    PhysicalKey::Code(KeyCode::KeyJ) => ui.invoke_navigate(4),
+                    _ => return EventResult::Propagate,
+                }
+                return EventResult::PreventDefault;
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+    let result = ui.run();
+    worker.abort();
+    result?;
+    Ok(())
 }

@@ -1,0 +1,87 @@
+use crate::MainWindow;
+use anyhow::{ensure, Result};
+use dc_storage::{AppConfig, IncomingMode};
+
+pub fn load(ui: &MainWindow, c: &AppConfig) {
+    ui.set_nick(c.nick.clone().into());
+    ui.set_description(c.description.clone().into());
+    ui.set_email(c.email.clone().into());
+    ui.set_detect_encoding(
+        c.detect_nmdc_encoding && c.default_nmdc_encoding.eq_ignore_ascii_case("UTF-8"),
+    );
+    ui.set_encoding(c.default_nmdc_encoding.clone().into());
+    ui.set_download(c.download_dir.clone().into());
+    ui.set_incomplete(c.incomplete_dir.clone().into());
+    ui.set_slots(c.slots.to_string().into());
+    ui.set_dl_limit(c.max_download_kibs.to_string().into());
+    ui.set_ul_limit(c.max_upload_kibs.to_string().into());
+    ui.set_tcp(c.tcp_port.to_string().into());
+    ui.set_external_ip(c.external_ip.clone().into());
+    ui.set_udp(c.udp_port.to_string().into());
+    ui.set_tls(c.tls_port.to_string().into());
+    ui.set_dht_port(c.dht_port.to_string().into());
+    ui.set_mode(match c.incoming_mode {
+        IncomingMode::Upnp => 0,
+        IncomingMode::Direct => 1,
+        IncomingMode::Passive => 2,
+    });
+    ui.set_dht(c.enable_dht);
+    ui.set_zstd(c.prefer_zstd);
+    ui.set_overlap(c.overlap_chunks);
+    ui.set_dark(c.dark_theme);
+    ui.set_compact(c.compact_ui);
+    ui.set_show_hub_images(c.show_hub_images);
+    ui.set_auto_user_avatars(c.auto_user_avatars);
+    ui.set_dock(c.show_transfer_dock);
+    ui.set_recent(crate::models::strings(
+        std::iter::once("Недавние".to_owned()).chain(c.recent_hubs.clone()),
+    ));
+}
+
+pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
+    ensure!(!ui.get_nick().trim().is_empty(), "Укажите ник");
+    c.nick = ui.get_nick().trim().to_owned();
+    c.description = ui.get_description().to_string();
+    c.email = ui.get_email().to_string();
+    c.detect_nmdc_encoding = ui.get_detect_encoding();
+    c.default_nmdc_encoding = if c.detect_nmdc_encoding {
+        "UTF-8".into()
+    } else {
+        ui.get_encoding().trim().to_owned()
+    };
+    c.download_dir = ui.get_download().trim().to_owned();
+    c.incomplete_dir = ui.get_incomplete().trim().to_owned();
+    ensure!(
+        !c.download_dir.is_empty() && !c.incomplete_dir.is_empty(),
+        "Укажите обе папки загрузки"
+    );
+    c.slots = ui.get_slots().parse()?;
+    ensure!(c.slots > 0, "Нужен хотя бы один слот отдачи");
+    c.max_download_kibs = ui.get_dl_limit().parse()?;
+    c.max_upload_kibs = ui.get_ul_limit().parse()?;
+    c.tcp_port = ui.get_tcp().parse()?;
+    c.udp_port = ui.get_udp().parse()?;
+    c.tls_port = ui.get_tls().parse()?;
+    c.dht_port = ui.get_dht_port().parse()?;
+    c.incoming_mode = match ui.get_mode() {
+        1 => IncomingMode::Direct,
+        2 => IncomingMode::Passive,
+        _ => IncomingMode::Upnp,
+    };
+    if matches!(c.incoming_mode, IncomingMode::Direct) {
+        let ip = ui.get_external_ip();
+        let ip: std::net::Ipv4Addr = ip
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Укажите внешний IPv4 для прямого подключения"))?;
+        ensure!(
+            !ip.is_unspecified() && !ip.is_multicast(),
+            "Укажите адрес, доступный участникам хаба"
+        );
+        c.external_ip = ip.to_string();
+    }
+    c.enable_dht = ui.get_dht();
+    c.prefer_zstd = ui.get_zstd();
+    c.overlap_chunks = ui.get_overlap();
+    Ok(c)
+}

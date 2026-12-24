@@ -76,8 +76,8 @@ impl AdlSearchRule {
                 .unwrap_or(false)
         } else {
             file.name
-                .to_ascii_lowercase()
-                .contains(&self.pattern.to_ascii_lowercase())
+                .to_lowercase()
+                .contains(&self.pattern.to_lowercase())
         }
     }
 }

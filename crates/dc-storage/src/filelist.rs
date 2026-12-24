@@ -95,16 +95,28 @@ impl DirectoryNode {
     }
 
     pub fn decode(data: &[u8], format: FileListFormat) -> Result<Self, StorageError> {
-        let xml_bytes = match format {
-            FileListFormat::Xml => data.to_vec(),
-            FileListFormat::Bz2 => {
-                let mut dec = BzDecoder::new(data);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)?;
-                out
+        const MAX_XML_BYTES: usize = 256 * 1024 * 1024;
+        let mut xml_bytes = Vec::new();
+        let limit = MAX_XML_BYTES as u64 + 1;
+        match format {
+            FileListFormat::Xml if data.len() > MAX_XML_BYTES => {
+                return Err(StorageError::Xml("filelist exceeds XML size limit".into()))
             }
-            FileListFormat::Zstd => zstd::decode_all(Cursor::new(data))?,
-        };
+            FileListFormat::Xml => xml_bytes.extend_from_slice(data),
+            FileListFormat::Bz2 => {
+                BzDecoder::new(data)
+                    .take(limit)
+                    .read_to_end(&mut xml_bytes)?;
+            }
+            FileListFormat::Zstd => {
+                zstd::stream::read::Decoder::new(Cursor::new(data))?
+                    .take(limit)
+                    .read_to_end(&mut xml_bytes)?;
+            }
+        }
+        if xml_bytes.len() > MAX_XML_BYTES {
+            return Err(StorageError::Xml("filelist exceeds XML size limit".into()));
+        }
         let xml = String::from_utf8_lossy(&xml_bytes);
         parse_filelist_xml(&xml)
     }
@@ -162,6 +174,11 @@ fn parse_filelist_xml(xml: &str) -> Result<DirectoryNode, StorageError> {
                         b"TS" => node.timestamp = v.parse::<i64>().ok(),
                         _ => {}
                     }
+                }
+                if stack.len() >= 128 {
+                    return Err(StorageError::Xml(
+                        "filelist directory nesting exceeds limit".into(),
+                    ));
                 }
                 stack.push(node);
             }

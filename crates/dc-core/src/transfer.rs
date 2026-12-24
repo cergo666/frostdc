@@ -122,8 +122,41 @@ impl BandwidthLimiter {
 }
 
 /// Shared state for the async P2P transfer server and client.
+#[derive(Default)]
+struct UploadSlots {
+    limit: usize,
+    active: usize,
+    grants: HashMap<String, Instant>,
+    reserved_active: std::collections::HashSet<String>,
+}
+
+struct UploadPermit {
+    slots: Arc<parking_lot::Mutex<UploadSlots>>,
+    reserved: Option<String>,
+}
+
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        let mut slots = self.slots.lock();
+        if let Some(key) = &self.reserved {
+            slots.reserved_active.remove(key);
+        } else {
+            slots.active -= 1;
+        }
+    }
+}
+
+struct NmdcIncoming {
+    ip: Option<std::net::IpAddr>,
+    tls: bool,
+    stream: tokio::sync::oneshot::Sender<TcpStream>,
+}
+
 #[derive(Clone)]
 pub struct TransferManager {
+    nmdc_incoming: Arc<parking_lot::Mutex<Option<NmdcIncoming>>>,
+    nmdc_endpoints: Arc<RwLock<(Option<SocketAddr>, Option<SocketAddr>)>>,
+    upload_slots: Arc<parking_lot::Mutex<UploadSlots>>,
     my_cid: Cid,
     nick: String,
     storage: Storage,
@@ -158,6 +191,12 @@ pub struct TransferConfig {
 impl TransferManager {
     pub fn new(cfg: TransferConfig) -> Self {
         Self {
+            nmdc_incoming: Default::default(),
+            nmdc_endpoints: Default::default(),
+            upload_slots: Arc::new(parking_lot::Mutex::new(UploadSlots {
+                limit: usize::MAX,
+                ..Default::default()
+            })),
             my_cid: cfg.my_cid,
             nick: cfg.nick,
             storage: cfg.storage,
@@ -173,6 +212,106 @@ impl TransferManager {
             tcp_port: Arc::new(RwLock::new(cfg.tcp_port)),
             tls_port: Arc::new(RwLock::new(cfg.tls_port)),
         }
+    }
+
+    pub(crate) fn set_nmdc_endpoints(&self, tcp: Option<SocketAddr>, tls: Option<SocketAddr>) {
+        *self.nmdc_endpoints.write() = (tcp, tls);
+    }
+
+    pub(crate) fn nmdc_endpoint(&self, tls: bool) -> Option<SocketAddr> {
+        let endpoints = self.nmdc_endpoints.read();
+        if tls {
+            endpoints.1
+        } else {
+            endpoints.0
+        }
+    }
+
+    pub(crate) fn expect_nmdc(
+        &self,
+        ip: Option<std::net::IpAddr>,
+        tls: bool,
+    ) -> Result<tokio::sync::oneshot::Receiver<TcpStream>, CoreError> {
+        let mut pending = self.nmdc_incoming.lock();
+        if pending
+            .as_ref()
+            .is_some_and(|request| !request.stream.is_closed())
+        {
+            return Err(CoreError::Transfer(
+                "Уже ожидается входящее подключение NMDC".into(),
+            ));
+        }
+        let (stream, receiver) = tokio::sync::oneshot::channel();
+        *pending = Some(NmdcIncoming { ip, tls, stream });
+        Ok(receiver)
+    }
+
+    pub(crate) async fn fetch_nmdc_incoming(
+        &self,
+        receiver: tokio::sync::oneshot::Receiver<TcpStream>,
+        tls: bool,
+        nick: &str,
+        peer: &str,
+        encoding: &NmdcEncoding,
+        identifier: &str,
+        hub: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut socket = tokio::time::timeout(Duration::from_secs(12), receiver)
+            .await
+            .map_err(|_| {
+                CoreError::Transfer("Участник не подключился к входящему порту NMDC".into())
+            })?
+            .map_err(|_| CoreError::Transfer("Входящий запрос NMDC отменён".into()))?;
+        if tls {
+            let mut socket = self
+                .tls
+                .acceptor()
+                .accept(socket)
+                .await
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.nmdc_download(&mut socket, nick, peer, encoding, identifier, hub)
+                .await
+        } else {
+            self.nmdc_download(&mut socket, nick, peer, encoding, identifier, hub)
+                .await
+        }
+    }
+
+    pub(crate) fn keyprint(&self) -> &str {
+        &self.tls.keyprint
+    }
+
+    pub(crate) fn set_upload_slots(&self, slots: u32) {
+        self.upload_slots.lock().limit = slots as usize;
+    }
+
+    pub(crate) fn grant_upload_slot(&self, identity: String) {
+        let mut slots = self.upload_slots.lock();
+        slots.grants.retain(|_, expiry| *expiry > Instant::now());
+        slots
+            .grants
+            .insert(identity, Instant::now() + Duration::from_secs(3600));
+    }
+
+    fn upload_permit(&self, identity: &str) -> Option<UploadPermit> {
+        let mut slots = self.upload_slots.lock();
+        let reserved = if slots.active < slots.limit {
+            slots.active += 1;
+            None
+        } else if slots
+            .grants
+            .get(identity)
+            .is_some_and(|expiry| *expiry > Instant::now())
+            && slots.reserved_active.insert(identity.to_owned())
+        {
+            Some(identity.to_owned())
+        } else {
+            return None;
+        };
+        Some(UploadPermit {
+            slots: self.upload_slots.clone(),
+            reserved,
+        })
     }
 
     pub fn active_snapshots(&self) -> Vec<TransferSnapshot> {
@@ -216,6 +355,27 @@ impl TransferManager {
                 if mgr.ip_filter.read().is_blocked(peer_addr.ip()) {
                     continue;
                 }
+                let incoming = {
+                    let mut pending = mgr.nmdc_incoming.lock();
+                    if pending.as_ref().is_some_and(|r| {
+                        r.tls == use_tls
+                            && !r.stream.is_closed()
+                            && r.ip
+                                .is_none_or(|ip| ip.to_canonical() == peer_addr.ip().to_canonical())
+                    }) {
+                        pending.take()
+                    } else {
+                        None
+                    }
+                };
+                let stream = if let Some(incoming) = incoming {
+                    match incoming.stream.send(stream) {
+                        Ok(()) => continue,
+                        Err(stream) => stream,
+                    }
+                } else {
+                    stream
+                };
                 if mgr.active_connections.load(Ordering::Relaxed) >= mgr.max_connections {
                     continue;
                 }
@@ -255,7 +415,11 @@ impl TransferManager {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let first_line = read_line_delimited(&mut stream, b'\n', MAX_HEADER_BYTES).await;
+        let first = stream.read_u8().await?;
+        let delim = if first == b'$' { b'|' } else { b'\n' };
+        let first_line = read_line_delimited(&mut stream, delim, MAX_HEADER_BYTES)
+            .await
+            .map(|line| format!("{}{line}", char::from(first)));
         match first_line {
             Ok(line) if line.starts_with("CSUP ") => {
                 self.serve_adc_peer(&mut stream, &line, peer_addr, is_tls)
@@ -290,6 +454,7 @@ impl TransferManager {
         stream.write_all(inf.to_wire().as_bytes()).await?;
 
         let mut peer_nick = peer_addr.to_string();
+        let mut identity = String::new();
 
         loop {
             let line = match read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await {
@@ -301,6 +466,10 @@ impl TransferManager {
             };
             match msg.command {
                 AdcCommand::Inf => {
+                    if let Some(cid) = msg.get_named("ID").filter(|cid| cid.parse::<Cid>().is_ok())
+                    {
+                        identity = format!("adc:{cid}:{}", peer_addr.ip());
+                    }
                     if let Some(ni) = msg.get_named("NI") {
                         peer_nick = ni.to_string();
                     }
@@ -337,6 +506,7 @@ impl TransferManager {
                             req_bytes,
                             compression,
                             &peer_nick,
+                            &identity,
                             is_tls,
                             false,
                         )
@@ -365,6 +535,7 @@ impl TransferManager {
             .trim_start_matches("$MyNick ")
             .trim_end_matches('|')
             .to_string();
+        let identity = format!("nmdc:{peer_nick}:{}", peer_addr.ip());
         let lock = b"EXTENDEDPROTOCOLABCABCABCABCABCABC";
         let my_hdr = format!(
             "$MyNick {}|$Lock {} Pk=FrostDC|",
@@ -415,6 +586,7 @@ impl TransferManager {
                         bytes,
                         comp,
                         &peer_nick,
+                        &identity,
                         false,
                         true,
                     )
@@ -435,6 +607,7 @@ impl TransferManager {
         req_bytes: i64,
         compression: TransferCompression,
         peer_nick: &str,
+        identity: &str,
         is_tls: bool,
         is_nmdc: bool,
     ) -> Result<bool, CoreError>
@@ -483,6 +656,16 @@ impl TransferManager {
                 let Some((real_path, file_size)) = self.lookup_file_path(tth) else {
                     send_not_found(stream, is_nmdc).await?;
                     return Ok(true);
+                };
+                let Some(_slot) = self.upload_permit(identity) else {
+                    if is_nmdc {
+                        stream.write_all(b"$MaxedOut|").await?;
+                    } else {
+                        stream
+                            .write_all(b"CSTA 153 No\\sslots\\savailable\n")
+                            .await?;
+                    }
+                    return Ok(false);
                 };
                 let avail = file_size.saturating_sub(start);
                 let to_send = if req_bytes < 0 {
@@ -575,7 +758,7 @@ impl TransferManager {
     }
 
     fn lookup_leaves(&self, tth: &str) -> Option<Vec<u8>> {
-        if let Ok(recs) = self.storage.lookup_by_tth(tth) {
+        if let Ok(recs) = self.storage.shared_files_by_tth(tth) {
             if let Some(rec) = recs.into_iter().next() {
                 if !rec.leaves.is_empty() {
                     return Some(rec.leaves);
@@ -591,7 +774,7 @@ impl TransferManager {
                 return Some((tmp.real_path, tmp.size));
             }
         }
-        if let Ok(recs) = self.storage.lookup_by_tth(tth) {
+        if let Ok(recs) = self.storage.shared_files_by_tth(tth) {
             for rec in recs {
                 let p = PathBuf::from(&rec.path);
                 if p.exists() {
@@ -600,6 +783,172 @@ impl TransferManager {
             }
         }
         None
+    }
+
+    pub(crate) async fn fetch_nmdc(
+        &self,
+        addr: SocketAddr,
+        tls: bool,
+        local_nick: &str,
+        peer: &str,
+        enc: &NmdcEncoding,
+        identifier: &str,
+        hub: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                CoreError::Transfer("Хаб передал адрес, но TCP-порт участника недоступен".into())
+            })??;
+        if tls {
+            let connector = self.tls.peer_connector(None)?;
+            let sni =
+                rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
+            let mut stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.nmdc_download(&mut stream, local_nick, peer, enc, identifier, hub)
+                .await
+        } else {
+            self.nmdc_download(&mut tcp, local_nick, peer, enc, identifier, hub)
+                .await
+        }
+    }
+
+    async fn nmdc_download<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        local_nick: &str,
+        peer: &str,
+        enc: &NmdcEncoding,
+        identifier: &str,
+        hub: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        use dc_proto::NmdcCommand::*;
+        let reference = dc_proto::HubUrl::parse(hub)
+            .ok()
+            .map(|url| format!("Ref={}", url.socket_addr_str()))
+            .unwrap_or_default();
+        stream
+            .write_all(&enc.encode(&format!(
+                "$MyNick {local_nick}|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=FrostDC{reference}|"
+            )))
+            .await?;
+        let frame = read_frame(stream, b'|', MAX_HEADER_BYTES).await?;
+        if !matches!(NmdcCommand::parse_bytes(&frame, enc), MyNick(nick) if nick == peer) {
+            return Err(CoreError::Transfer("Подключился другой участник".into()));
+        }
+        let (mut ready, mut direction, mut key) = (false, false, false);
+        for _ in 0..16 {
+            let frame = read_frame(stream, b'|', MAX_HEADER_BYTES).await?;
+            match NmdcCommand::parse_bytes(&frame, enc) {
+                Lock { lock, .. } => {
+                    let mut answer = b"$Supports MiniSlots XmlBZList ADCGet TTHF|$Direction Download 12345|$Key ".to_vec();
+                    answer.extend_from_slice(&lock_to_key(&lock));
+                    answer.push(b'|');
+                    stream.write_all(&answer).await?;
+                    ready = true;
+                }
+                Direction { .. } if frame.starts_with(b"$Direction Upload ") => direction = true,
+                Key(_) => key = true,
+                Error(e) => return Err(CoreError::Transfer(e)),
+                _ => {}
+            }
+            if ready && direction && key {
+                break;
+            }
+        }
+        if !ready || !direction || !key {
+            return Err(CoreError::Transfer(
+                "Участник не согласовал скачивание NMDC".into(),
+            ));
+        }
+        stream
+            .write_all(format!("$ADCGET file {identifier} 0 -1|").as_bytes())
+            .await?;
+        self.receive_payload(stream, b'|', "$ADCSND", identifier)
+            .await
+    }
+
+    pub(crate) async fn fetch_adc_list(
+        &self,
+        addr: SocketAddr,
+        token: &str,
+        cid: &str,
+        keyprint: Option<String>,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut tcp = TcpStream::connect(addr).await?;
+        if let Some(keyprint) = keyprint {
+            let connector = self.tls.peer_connector(Some(keyprint))?;
+            let sni =
+                rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
+            let mut stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.adc_list_download(&mut stream, token, cid).await
+        } else {
+            self.adc_list_download(&mut tcp, token, cid).await
+        }
+    }
+
+    async fn adc_list_download<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        token: &str,
+        cid: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        stream.write_all(b"CSUP ADBAS0 ADBASE ADTIGR\n").await?;
+        let sup = AdcMessage::parse(&read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?)?;
+        if sup.command != AdcCommand::Sup {
+            return Err(CoreError::Transfer("Ожидался CSUP".into()));
+        }
+        let mut inf = AdcMessage::new(AdcType::Client, AdcCommand::Inf);
+        inf.add_named("ID", &self.my_cid.to_base32());
+        inf.add_named("TO", token);
+        stream.write_all(inf.to_wire().as_bytes()).await?;
+        let inf = AdcMessage::parse(&read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?)?;
+        if inf.command != AdcCommand::Inf || inf.get_named("ID") != Some(cid) {
+            return Err(CoreError::Transfer("Подключился другой участник".into()));
+        }
+        stream.write_all(b"CGET file files.xml.bz2 0 -1\n").await?;
+        self.receive_payload(stream, b'\n', "CSND", "files.xml.bz2")
+            .await
+    }
+
+    async fn receive_payload<S: AsyncRead + Unpin>(
+        &self,
+        stream: &mut S,
+        delimiter: u8,
+        command: &str,
+        identifier: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let header = read_line_delimited(stream, delimiter, MAX_HEADER_BYTES).await?;
+        let fields: Vec<_> = header.split_ascii_whitespace().collect();
+        let limit = if identifier.starts_with("TTH/") {
+            64 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
+        let [kind, "file", name, "0", len] = fields.as_slice() else {
+            return Err(CoreError::Transfer(format!(
+                "Участник не передал данные: {header}"
+            )));
+        };
+        let len = len
+            .parse::<usize>()
+            .ok()
+            .filter(|len| (1..=limit).contains(len));
+        let Some(len) = len.filter(|_| *kind == command && *name == identifier) else {
+            return Err(CoreError::Transfer(
+                "Некорректный заголовок передачи".into(),
+            ));
+        };
+        let mut bytes = vec![0; len];
+        stream.read_exact(&mut bytes).await?;
+        self.dl_limiter.consume(len).await;
+        Ok(bytes)
     }
 
     /// Connects to an ADC/ADCS peer and downloads its filelist (`.xml.zst` with `.xml.bz2` fallback).
@@ -612,7 +961,7 @@ impl TransferManager {
     ) -> Result<DirectoryNode, CoreError> {
         let tcp = TcpStream::connect(addr).await?;
         if use_tls {
-            let connector = self.tls.connector(expected_keyprint)?;
+            let connector = self.tls.peer_connector(expected_keyprint)?;
             let sni = rustls::pki_types::ServerName::try_from("localhost".to_string())
                 .map_err(|e| CoreError::Tls(e.to_string()))?;
             let mut tls_stream = connector
@@ -696,7 +1045,7 @@ impl TransferManager {
     ) -> Result<(), CoreError> {
         let tcp = TcpStream::connect(addr).await?;
         if use_tls {
-            let connector = self.tls.connector(expected_keyprint)?;
+            let connector = self.tls.peer_connector(expected_keyprint)?;
             let sni = rustls::pki_types::ServerName::try_from("localhost".to_string())
                 .map_err(|e| CoreError::Tls(e.to_string()))?;
             let mut tls_stream = connector
@@ -996,6 +1345,15 @@ async fn read_line_delimited<S: AsyncRead + Unpin>(
     delim: u8,
     max_len: usize,
 ) -> Result<String, CoreError> {
+    let buf = read_frame(stream, delim, max_len).await?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    delim: u8,
+    max_len: usize,
+) -> Result<Vec<u8>, CoreError> {
     let mut buf = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
     loop {
@@ -1011,7 +1369,7 @@ async fn read_line_delimited<S: AsyncRead + Unpin>(
             return Err(CoreError::Transfer("protocol line exceeded limit".into()));
         }
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }
 
 #[cfg(test)]

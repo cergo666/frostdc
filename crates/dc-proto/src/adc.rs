@@ -254,9 +254,13 @@ impl AdcMessage {
 
     pub fn parse(line: &str) -> Result<Self, ProtoError> {
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() < 4 {
+        if !trimmed
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|header| header.is_ascii())
+        {
             return Err(ProtoError::InvalidAdc(format!(
-                "line too short: {trimmed:?}"
+                "invalid ADC header: {trimmed:?}"
             )));
         }
         let msg_type = AdcType::from_byte(trimmed.as_bytes()[0])?;
@@ -332,6 +336,11 @@ pub fn verify_keyprint(der_cert: &[u8], expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_ascii_header() {
+        assert!(AdcMessage::parse("IST� AB").is_err());
+    }
 
     #[test]
     fn adc_roundtrip_and_escaping() {

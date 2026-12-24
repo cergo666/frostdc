@@ -311,6 +311,18 @@ pub enum NmdcCommand {
 
 impl NmdcCommand {
     /// Parses a single NMDC command frame (without trailing `|`) using the hub's strict encoding.
+    pub fn myinfo_status_offset(frame: &[u8]) -> Option<usize> {
+        let payload = frame.strip_prefix(b"$MyINFO $ALL ")?;
+        let offset = frame.len() - payload.len();
+        let mut separators = payload
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'$');
+        let (before, _) = separators.nth(1)?;
+        let (after, _) = separators.next()?;
+        (after > before + 1).then_some(offset + after - 1)
+    }
+
     pub fn parse_bytes(frame: &[u8], encoding: &NmdcEncoding) -> Self {
         if let Some(rest) = frame.strip_prefix(b"$Lock ") {
             let (lock, pk) = match rest.windows(4).position(|w| w == b" Pk=") {
@@ -326,6 +338,16 @@ impl NmdcCommand {
             return Self::Key(rest.to_vec());
         }
 
+        if let Some(offset) = Self::myinfo_status_offset(frame) {
+            let mut text = frame.to_vec();
+            text[offset] = 1;
+            let decoded = encoding.decode(&text);
+            if let Some(Ok(mut info)) = decoded.strip_prefix("$MyINFO $ALL ").map(NmdcMyInfo::parse)
+            {
+                info.flag = frame[offset];
+                return Self::MyInfo(info);
+            }
+        }
         let line = encoding.decode(frame);
         Self::parse_str(&line)
     }
@@ -520,17 +542,24 @@ impl NmdcCommand {
 
 fn parse_sr(rest: &str) -> Option<NmdcCommand> {
     let (nick, after_nick) = rest.split_once(' ')?;
-    let (file_info, after_slots) = after_nick.split_once('\x05')?;
-    let (slots_str, hub_part) = after_slots.split_once('\x05')?;
-    let (free_s, total_s) = slots_str.split_once('/')?;
-    let free_slots = free_s.parse::<u32>().unwrap_or(0);
-    let total_slots = total_s.parse::<u32>().unwrap_or(0);
-
-    let (path, size, is_dir) = if let Some((p, sz_s)) = file_info.rsplit_once('\x05') {
-        (p.to_string(), sz_s.parse::<u64>().unwrap_or(0), false)
-    } else {
-        (file_info.to_string(), 0, true)
-    };
+    let (first, rest) = after_nick.split_once('\x05')?;
+    // In a file result the size follows the first separator. Directory results put
+    // the slot counts immediately after the path and omit the size separator.
+    let (path, size, slots, hub_part) =
+        match rest.split_once('\x05').and_then(|(size_slots, hub)| {
+            let (size, slots) = size_slots.split_once(' ')?;
+            Some((size.parse::<u64>().ok()?, slots, hub))
+        }) {
+            Some((size, slots, hub)) => (first, Some(size), slots, hub),
+            None => {
+                let (path, slots) = first.rsplit_once(' ')?;
+                (path, None, slots, rest)
+            }
+        };
+    let (free, total) = slots.split_once('/')?;
+    let free_slots = free.parse().ok()?;
+    let total_slots = total.parse().ok()?;
+    let path = unescape_nmdc(path);
 
     let tth = hub_part
         .strip_prefix("TTH:")
@@ -540,8 +569,8 @@ fn parse_sr(rest: &str) -> Option<NmdcCommand> {
     Some(NmdcCommand::SearchResult {
         nick: nick.to_string(),
         path,
-        size,
-        is_dir,
+        size: size.unwrap_or(0),
+        is_dir: size.is_none(),
         free_slots,
         total_slots,
         tth,
@@ -552,6 +581,39 @@ fn parse_sr(rest: &str) -> Option<NmdcCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn myinfo_status_is_binary_under_utf8() {
+        let command = NmdcCommand::parse_bytes(
+            b"$MyINFO $ALL Peer <Test V:1,M:A,H:1/0/0,S:1>$ $100\x91$$0$",
+            &NmdcEncoding::utf8(),
+        );
+        assert!(
+            matches!(command, NmdcCommand::MyInfo(info) if info.flag == 0x91 && info.connection == "100")
+        );
+    }
+
+    #[test]
+    fn parses_file_and_directory_search_results() {
+        let file = NmdcCommand::parse_str(
+            "$SR peer Открытые данные\\пример.txt\x0542 1/5\x05TTH:ABC (hub:411)\x05me",
+        );
+        assert!(matches!(
+            file,
+            NmdcCommand::SearchResult {
+                size: 42,
+                is_dir: false,
+                free_slots: 1,
+                total_slots: 5,
+                ..
+            }
+        ));
+        let dir =
+            NmdcCommand::parse_str("$SR peer Открытые данные 2/5\x05Example Hub (hub:411)\x05me");
+        assert!(
+            matches!(dir, NmdcCommand::SearchResult { path, size: 0, is_dir: true, free_slots: 2, .. } if path == "Открытые данные")
+        );
+    }
 
     #[test]
     fn lock_to_key_and_extended_check() {

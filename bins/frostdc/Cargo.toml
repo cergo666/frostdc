@@ -2,20 +2,24 @@
 name = "frostdc"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 license.workspace = true
-description = "FrostDC — compact cross-platform egui desktop client for Direct Connect (NMDC/ADC/DHT)"
+description = "FrostDC — compact cross-platform Slint desktop client for Direct Connect (NMDC/ADC/DHT)"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+arboard = { version = "3", default-features = false }
 anyhow.workspace = true
 chrono.workspace = true
 dc-core.workspace = true
 dc-proto.workspace = true
 dc-storage.workspace = true
-eframe.workspace = true
-egui.workspace = true
-egui_extras.workspace = true
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "unstable-winit-030", "renderer-software", "compat-1-2"] }
 rfd.workspace = true
-serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+slint-build = "=1.19.1"

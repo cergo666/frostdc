@@ -32,7 +32,7 @@
     - `https://cdn.jsdelivr.net/npm/geolite2-country/GeoLite2-Country.mmdb.gz`
   - **Определение внешнего IP:** `https://api.ipify.org`, `https://ipv4.icanhazip.com`, `https://api64.ipify.org`, `https://ipv6.icanhazip.com` + UPnP IGD (`igd-next`).
 - **Два компактных бинарника:**
-  - `frostdc` — кроссплатформенный десктопный клиент на **`egui` / `eframe`** (тёмная/светлая темы, вкладки хабов и файллистов с ADL-фильтром, drag-and-drop временные шары, кликабельные `magnet:`, виртуализированные таблицы на десятки тысяч пользователей/хабов/результатов).
+  - `frostdc` — кроссплатформенный десктопный клиент на **Slint** (тёмная/светлая темы, вкладки хабов и файллистов с ADL-фильтром, drag-and-drop временные шары, кликабельные `magnet:`, виртуализированные таблицы на десятки тысяч пользователей/хабов/результатов).
   - `frostdcd` — headless-демон с JSON-RPC 2.0 (`/jsonrpc`) и WebSocket (`/ws`), встроенным CLI-клиентом управления (`frostdcd ctl`), калькулятором TTH (`frostdcd tth`) и мигратором (`frostdcd migrate`).
 
 ## Архитектура репозитория
@@ -45,11 +45,13 @@ frostdc/
 │   ├── dc-core/       # Асинхронный движок на Tokio: хабы, P2P-трансферы (TLS/ZST1/TTHL), DHT, GeoIP, хаблисты, UPnP/SOCKS5
 │   └── dc-rpc/        # JSON-RPC 2.0 + WebSocket сервер на axum
 └── bins/
-    ├── frostdc/       # Нативный GUI клиент на egui/eframe
+    ├── frostdc/       # Нативный GUI клиент на Slint
     └── frostdcd/      # Headless-демон, CLI-контроллер, TTH-утилита и мигратор
 ```
 
 ## Сборка и запуск
+
+Для графического клиента нужен Rust 1.95 или новее. Интерфейс использует Slint с программным рендерингом и [иконки Lucide](bins/frostdc/ui/icons/LICENSE).
 
 ### Зависимости на Linux (Debian/Ubuntu)
 
@@ -115,3 +117,5 @@ FrostDC не появился бы без работы разработчико�
 - **[StrongDC++](http://strongdc.sourceforge.net/)** (*Big Muscle*) — спецификация Kademlia DHT поверх UDP для DC, сегментной загрузки и Partial File Sharing (PFSR).
 - **[AirDC++](https://www.airdcpp.net/)** — развитие современных расширений ADC (`HBRI`, `MCN1`, `SUDP`, профили шары и расширенные метаданные файллистов).
 - **Eli Biham & Ross Anderson** — алгоритм хэширования **Tiger-192**.
+
+[Совместимость с NMDC 1.6 и настройки клиента](docs/nmdc-compatibility.md)

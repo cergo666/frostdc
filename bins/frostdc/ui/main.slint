@@ -1,0 +1,690 @@
+import { ListView, ScrollView, ComboBox, CheckBox, Palette } from "std-widgets.slint";
+
+export struct Entry {
+    title: string, detail: string, first: string, second: string, third: string,
+    picture: image, avatar-available: bool, role: string, favorite: bool, muted: bool, key: string, number: string, mark: string, selected: bool, tone: int, progress: float,
+}
+global Ink {
+    in-out property <bool> dark;
+    out property <color> bg: dark ? #161b23 : #f3f5f8;
+    out property <color> surface: dark ? #1e2530 : #ffffff;
+    out property <color> line: dark ? #35404f : #dce2eb;
+    out property <color> fg: dark ? #eef3fb : #1d2b40;
+    out property <color> dim: dark ? #a9b8cb : #53667f;
+    out property <color> blue: dark ? #80bdff : #175dc0;
+    out property <color> tint: dark ? #263d5a : #e6f0ff;
+    out property <color> green: dark ? #62dfba : #087656;
+}
+component Label inherits Text {
+    color: Ink.fg;
+    vertical-alignment: center;
+    overflow: elide;
+    font-size: 13px;
+    min-width: 0;
+}
+component Glyph inherits Image {
+    width: 17px; image-fit: contain; colorize: Ink.dim;
+}
+component Tool inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> active;
+    in property <bool> primary;
+    in property <bool> plain;
+    in property <bool> enabled: true;
+    in property <color> ink: primary ? white : active ? Ink.blue : Ink.fg;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { if enabled { clicked(); } }
+    height: 32px;
+    width: content.min-width + 18px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: plain || active || primary ? 0px : 1px;
+    border-color: hit.has-hover ? Ink.blue : Ink.line;
+    opacity: enabled ? 1 : 0.55;
+    background: primary ? (hit.has-hover ? #124ea5 : #2168d4) : hit.pressed || hit.has-hover || active ? Ink.tint : plain ? transparent : Ink.surface;
+    content := HorizontalLayout {
+        alignment: center; spacing: 6px;
+        if root.icon.width > 0: Glyph { source: root.icon; colorize: root.ink; }
+        if root.label != "": Text { text: root.label; font-size: 13px; font-weight: root.active || root.primary ? 600 : 500; color: root.ink; vertical-alignment: center; }
+    }
+    hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+component Field inherits Rectangle {
+    in-out property <string> value <=> edit.text;
+    in property <string> hint;
+    in property <image> icon;
+    callback accepted;
+    forward-focus: edit;
+    min-width: 65px; height: 32px; horizontal-stretch: 1;
+    background: Ink.surface; border-radius: 6px; border-width: 1px;
+    border-color: edit.has-focus ? Ink.blue : Ink.line;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 8px; spacing: 7px;
+        if root.icon.width > 0: Glyph { source: root.icon; }
+        Rectangle {
+            clip: true;
+            if edit.text == "": Label { text: root.hint; color: Ink.dim; width: 100%; horizontal-alignment: left; }
+            edit := TextInput { single-line: true; color: Ink.fg; font-size: 13px; vertical-alignment: center; accepted => { root.accepted(); } }
+        }
+        if edit.text != "": Rectangle {
+            width: 16px;
+            Glyph { source: @image-url("icons/x.svg"); width: 14px; }
+            TouchArea { clicked => { edit.text = ""; edit.focus(); } }
+        }
+    }
+}
+component Rule inherits Rectangle { height: 1px; background: Ink.line; }
+component Heading inherits Label { font-weight: 650; font-size: 17px; }
+component Hint inherits Label { color: Ink.dim; font-size: 12px; }
+component Empty inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <image> icon;
+    in property <string> action;
+    callback clicked;
+    VerticalLayout {
+        alignment: center; spacing: 9px;
+        HorizontalLayout { alignment: center; Image { width: 34px; height: 34px; source: root.icon; colorize: Ink.blue; } }
+        Heading { text: root.title; horizontal-alignment: center; height: 24px; }
+        Label { text: root.hint; horizontal-alignment: center; color: Ink.dim; height: 21px; }
+        if root.action != "": HorizontalLayout { alignment: center; Tool { primary: true; label: root.action; clicked => { root.clicked(); } } }
+    }
+}
+component Avatar inherits Rectangle {
+    in property <Entry> item;
+    in property <length> diameter: 32px;
+    width: diameter; height: diameter; border-radius: diameter / 2;
+    background: item.tone == 0 ? #447acf : item.tone == 1 ? #12877b : item.tone == 2 ? #805cba : item.tone == 3 ? #c06935 : #48748e;
+    clip: true;
+    if root.item.picture.width > 0: Image { width: root.diameter; height: root.diameter; source: root.item.picture; image-fit: cover; }
+    if root.item.picture.width == 0 && root.item.role == "": Label { text: root.item.mark; font-size: root.diameter < 28px ? 11px : 13px; color: white; font-weight: 650; horizontal-alignment: center; }
+    if root.item.picture.width == 0 && root.item.role != "": Image {
+        width: parent.width * 0.65; height: self.width;
+        source: root.item.role == "op" ? @image-url("icons/crown.svg") : @image-url("icons/bot.svg");
+        colorize: white;
+    }
+}
+component Pair inherits Rectangle {
+    in property <string> title; in property <string> detail;
+    min-width: 40px; horizontal-stretch: 1;
+    VerticalLayout {
+        alignment: center; spacing: 2px;
+        Label { text: root.title; font-weight: 600; height: 18px; }
+        if root.detail != "": Hint { text: root.detail; height: 16px; }
+    }
+}
+export component MainWindow inherits Window {
+    title: "FrostDC"; icon: @image-url("icons/snowflake.svg");
+    preferred-width: 1220px; preferred-height: 770px;
+    min-width: 955px; min-height: 580px;
+    background: Ink.bg; default-font-size: 13px;
+    in-out property <bool> dark <=> Ink.dark;
+    in-out property <bool> compact;
+    in-out property <bool> show-hub-images: true;
+    in-out property <bool> auto-user-avatars: true;
+    in-out property <bool> dock;
+    in-out property <int> page;
+    in-out property <int> section;
+    in-out property <int> transfers-page;
+    in-out property <string> address;
+    in-out property <string> filter;
+    in-out property <string> query;
+    in-out property <string> min-size;
+    in-out property <string> max-size;
+    in-out property <bool> free-only;
+    in-out property <int> file-type;
+    in-out property <int> protocol;
+    in-out property <int> sort;
+    in-out property <string> user-filter;
+    in-out property <string> draft;
+    in-out property <string> recipient;
+    in-out property <string> chat-filter;
+    in-out property <string> hub;
+    in-out property <string> list-name;
+    in-out property <string> search-hub;
+    in-out property <string> folder;
+    in-out property <string> nick;
+    in-out property <string> description;
+    in-out property <string> email;
+    in-out property <string> encoding;
+    in-out property <string> download;
+    in-out property <string> incomplete;
+    in-out property <string> slots;
+    in-out property <string> dl-limit;
+    in-out property <string> ul-limit;
+    in-out property <string> tcp;
+    in-out property <string> udp;
+    in-out property <string> tls;
+    in-out property <string> dht-port;
+    in-out property <bool> dht;
+    in-out property <bool> zstd;
+    in-out property <bool> overlap;
+    in-out property <int> mode;
+    in-out property <string> external-ip;
+    in-out property <string> notice;
+    in property <string> network;
+    in property <string> stats;
+    in property <string> speed;
+    in property <string> detail;
+    in property <string> empty-text;
+    in property <string> hub-status;
+    in property <string> hub-topic;
+    in property <string> version;
+    in property <bool> busy;
+    in property <bool> online;
+    in property <[Entry]> rows;
+    in property <[Entry]> hubs;
+    in property <[Entry]> users;
+    in property <[Entry]> messages;
+    in property <[Entry]> activity;
+    in property <[string]> history;
+    in property <[string]> recent;
+    in property <[string]> lists;
+    in property <[string]> targets;
+    callback action(string, string);
+    callback row-action(string, int);
+    callback navigate(int);
+    callback save-layout();
+    property <bool> catalog: page == 0 || page == 1;
+    property <length> row-height: compact ? 35px : 49px;
+    property <length> dock-height: 136px;
+    property <length> user-width: clamp(root.width * 0.29, 325px, 560px);
+    in-out property <int> user-sort;
+    in-out property <bool> only-favorites;
+    in-out property <bool> detect-encoding;
+    in-out property <Entry> member;
+    in-out property <bool> menu-open;
+    in property <[string]> user-commands;
+    in-out property <bool> command-prompt-open;
+    in property <string> command-prompt-label;
+    in property <string> command-prompt-question;
+    in-out property <string> command-prompt-value;
+    property <bool> command-menu;
+    changed menu-open => { if !menu-open { command-menu = false; } }
+    property <length> menu-y;
+    property <length> menu-x;
+    public function show-member(person: Entry, mx: length, my: length) {
+        member = person;
+        menu-x = mx;
+        menu-y = my;
+        menu-open = true;
+    }
+    changed page => { menu-open = false; }
+    changed hub => { menu-open = false; member = {}; }
+
+    init => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    public function focus-address() { address-field.focus(); }
+    changed dark => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    VerticalLayout {
+        x: 0; y: 0; width: root.width; height: root.height;
+        Rectangle {
+            height: 52px; background: Ink.surface;
+            HorizontalLayout {
+                padding-top: 10px; padding-bottom: 10px; padding-left: 16px; padding-right: 12px; spacing: 4px;
+                Glyph { source: @image-url("icons/snowflake.svg"); colorize: Ink.blue; width: 25px; }
+                Heading { text: "FrostDC"; width: 86px; font-size: 19px; }
+                for tab[i] in [
+                    { name: "Хабы", icon: @image-url("icons/globe.svg") },
+                    { name: "Избранное", icon: @image-url("icons/star.svg") },
+                    { name: "Чаты", icon: @image-url("icons/messages-square.svg") },
+                    { name: "Поиск", icon: @image-url("icons/search.svg") },
+                    { name: "Передачи", icon: @image-url("icons/arrow-down-to-line.svg") },
+                    { name: "Файллисты", icon: @image-url("icons/folder-open.svg") }
+                ]: Tool { plain: true; active: root.page == i; icon: tab.icon; label: tab.name; clicked => { root.navigate(i); } }
+                Rectangle { horizontal-stretch: 1; }
+                Tool { plain: true; icon: root.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg"); clicked => { root.dark = !root.dark; root.save-layout(); } }
+                Tool { plain: true; active: root.page == 6; icon: @image-url("icons/settings-2.svg"); label: "Настройки"; clicked => { root.navigate(6); } }
+            }
+        }
+        Rule {}
+        Rectangle {
+            height: 47px; background: Ink.bg;
+            HorizontalLayout {
+                padding-top: 7px; padding-bottom: 8px; padding-left: 15px; padding-right: 15px; spacing: 8px;
+                address-field := Field { value <=> root.address; icon: @image-url("icons/network.svg"); hint: "Адрес хаба или magnet-ссылка"; accepted => { root.action("connect", self.value); } }
+                if root.recent.length > 1: ComboBox { width: 135px; model: root.recent; current-index: 0; selected(s) => { if s != "Недавние" { root.address = s; } } }
+                Tool { primary: true; label: root.address.starts-with("magnet:") ? "В очередь" : "Подключиться"; icon: @image-url("icons/plug-zap.svg"); clicked => { root.action("connect", root.address); } }
+            }
+        }
+        Rule {}
+        if root.hubs.length > 0: Rectangle {
+            height: 36px; background: Ink.surface;
+            ScrollView {
+                vertical-scrollbar-policy: always-off;
+                HorizontalLayout {
+                    padding-left: 8px; spacing: 4px; alignment: start;
+                    for h in root.hubs: Rectangle {
+                        width: 175px; height: 34px;
+                        background: root.page == 2 && h.key == root.hub ? Ink.tint : Ink.surface;
+                        HorizontalLayout {
+                            padding-left: 8px; spacing: 5px;
+                            VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: h.selected ? Ink.green : #d39330; } }
+                            if h.picture.width > 0: VerticalLayout { alignment: center; Avatar { item: h; diameter: 20px; } }
+                            Label { text: h.mark + " " + h.title; font-weight: h.mark != "" ? 700 : 500; }
+                            Tool { plain: true; icon: @image-url("icons/x.svg"); clicked => { root.action("disconnect", h.key); } }
+                        }
+                        TouchArea { width: parent.width - 36px; clicked => { root.action("hub", h.key); } }
+                    }
+                }
+            }
+        }
+        if root.notice != "": Rectangle {
+            background: Ink.tint; height: 34px;
+            HorizontalLayout { padding-left: 15px; spacing: 8px;
+                Label { text: root.notice; color: Ink.blue; }
+                Tool { plain: true; icon: @image-url("icons/x.svg"); clicked => { root.notice = ""; } }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1; background: Ink.surface; clip: true;
+            if root.catalog || root.page == 3 || root.page == 4 || root.page == 5: VerticalLayout {
+                if root.catalog: HorizontalLayout {
+                    height: 58px; padding-top: 13px; padding-bottom: 13px; padding-left: 16px; padding-right: 15px; spacing: 10px;
+                    Heading { text: root.page == 0 ? "Публичные хабы" : "Избранные хабы"; width: 166px; }
+                    Hint { text: root.detail; width: 104px; }
+                    Field { value <=> root.filter; hint: "Название, страна или адрес"; icon: @image-url("icons/search.svg"); }
+                    ComboBox { width: 150px; model: ["Все протоколы", "NMDC", "ADC"]; current-index <=> root.protocol; }
+                    if root.page == 0: Tool { icon: @image-url("icons/refresh-cw.svg"); label: root.busy ? "Загрузка…" : "Обновить"; enabled: !root.busy; clicked => { root.action("refresh",""); } }
+                    if root.page == 1: Tool { icon: @image-url("icons/plus.svg"); label: "Добавить адрес"; clicked => { root.action("favorite", root.address); } }
+                }
+                if root.page == 3: VerticalLayout {
+                    padding: 12px; spacing: 8px;
+                    HorizontalLayout { spacing: 8px;
+                        Field { value <=> root.query; hint: "Название файла или TTH"; icon: @image-url("icons/search.svg"); accepted => { root.action("search",self.value); } }
+                        if root.history.length > 0: ComboBox { model: root.history; current-index: 0; width: 136px; selected(s) => { if s != "История" { root.query = s; } } }
+                        ComboBox { model: root.targets; current-value <=> root.search-hub; width: 165px; }
+                        Tool { label: "Найти"; icon: @image-url("icons/search.svg"); primary: true; clicked => { root.action("search",root.query); } }
+                        Tool { label: "Очистить"; clicked => { root.action("clear",""); } }
+                    }
+                    HorizontalLayout { spacing: 8px;
+                        ComboBox { width: 146px; model: ["Любой тип", "Аудио", "Видео", "Архивы", "Документы", "Изображения"]; current-index <=> root.file-type; }
+                        Field { width: 92px; value <=> root.min-size; hint: "От, МиБ"; }
+                        Field { width: 92px; value <=> root.max-size; hint: "До, МиБ"; }
+                        CheckBox { text: "Свободный слот"; checked <=> root.free-only; }
+                        Field { value <=> root.filter; hint: "Фильтр результатов"; }
+                        Hint { text: root.detail; width: 92px; }
+                    }
+                }
+                if root.page == 4: HorizontalLayout {
+                    height: 54px; padding-top: 11px; padding-bottom: 11px; padding-left: 14px; spacing: 5px; alignment: start;
+                    for title[i] in ["Очередь","Загрузки","Отдачи","Завершённые"]: Tool { icon: i == 0 ? @image-url("icons/list-ordered.svg") : i == 1 ? @image-url("icons/download.svg") : i == 2 ? @image-url("icons/upload.svg") : @image-url("icons/history.svg"); label: title; active: root.transfers-page == i; plain: true; clicked => { root.transfers-page = i; root.action("redraw",""); } }
+                }
+                if root.page == 5: VerticalLayout {
+                    padding: 10px; spacing: 6px;
+                    HorizontalLayout { spacing: 8px;
+                        Tool { label: "Открыть файллист"; icon: @image-url("icons/folder-open.svg"); clicked => { root.action("open",""); } }
+                        Tool { label: "Мои файлы"; icon: @image-url("icons/hard-drive.svg"); clicked => { root.action("preview",""); } }
+                        ComboBox { model: root.lists; current-value <=> root.list-name; selected(s) => { root.action("list",s); } }
+                        Field { value <=> root.filter; hint: "Фильтр или re:выражение"; }
+                    }
+                    HorizontalLayout { spacing: 6px;
+                        Tool { icon: @image-url("icons/arrow-left.svg"); enabled: root.folder != "/"; clicked => { root.action("up",""); } }
+                        Label { text: root.folder; }
+                        Tool { label: "Скачать файлы папки"; clicked => { root.action("batch",""); } }
+                    }
+                }
+                Rule {}
+                Rectangle {
+                    height: 32px; background: Ink.bg;
+                    HorizontalLayout { padding-left: 16px; padding-right: 10px; spacing: 12px;
+                        for title[i] in [root.catalog ? "Хаб и адрес" : "Имя файла", root.catalog ? "Участники" : "Размер", root.catalog ? "Объём" : root.page == 3 ? "Источники" : root.page == 5 ? "Тип" : "Состояние", root.catalog ? "Страна" : root.page == 3 ? "Слоты" : root.page == 5 ? "" : root.transfers-page == 0 ? "Приоритет" : root.transfers-page == 3 ? "Пользователь" : "Скорость"]: Rectangle {
+                            horizontal-stretch: i == 0 ? 1 : 0;
+                            min-width: i == 0 ? 100px : 104px;
+                            max-width: i == 0 ? 9999px : 104px;
+                            Hint { width: 100%; horizontal-alignment: left; text: title + (root.sort == i ? "  ↓" : root.sort == i + 4 ? "  ↑" : ""); font-weight: 600; }
+                            TouchArea { clicked => { root.sort = root.sort == i ? i + 4 : i; root.action("redraw",""); } }
+                        }
+                        Hint { width: 175px; text: root.page == 4 && (root.transfers-page == 1 || root.transfers-page == 2) ? "" : "Действия"; }
+                    }
+                }
+                Rule {}
+                Rectangle {
+                    vertical-stretch: 1;
+                    if root.rows.length == 0: Empty {
+                        icon: root.catalog ? @image-url("icons/globe.svg") : @image-url("icons/files.svg");
+                        title: root.empty-text;
+                        hint: root.busy ? "Получаем ответы от источников…" : root.page == 1 ? "Сохраните хаб звёздочкой в каталоге" : root.page == 3 ? "Поиск по названию работает на подключённых хабах" : "";
+                        action: root.page == 1 ? "Открыть каталог" : root.page == 0 && !root.busy ? "Обновить" : "";
+                        clicked => { if root.page == 1 { root.navigate(0); } else { root.action("refresh",""); } }
+                    }
+                    table := ListView {
+                        for row[i] in root.rows: Rectangle {
+                            height: root.row-height;
+                            background: over.has-hover ? Ink.tint : Ink.surface;
+                            over := TouchArea { double-clicked => { root.row-action("open", i); } }
+                            HorizontalLayout {
+                                padding-left: 16px; padding-right: 10px; spacing: 12px;
+                                HorizontalLayout { spacing: 10px;
+                                    if root.catalog: VerticalLayout { alignment: center; Avatar { item: row; diameter: root.compact ? 24px : 32px; } }
+                                    if !root.catalog: Glyph { source: root.page == 5 && row.selected ? @image-url("icons/folder.svg") : @image-url("icons/file-text.svg"); colorize: root.page == 5 && row.selected ? #cd8f27 : Ink.blue; }
+                                    Pair { title: row.title; detail: root.compact ? "" : row.detail; }
+                                }
+                                Label { width: 104px; text: row.first; }
+                                Label { width: 104px; text: row.second; }
+                                Label { width: 104px; text: row.third; color: Ink.dim; }
+                                HorizontalLayout { width: 175px; padding-top: (root.row-height - 32px) / 2; padding-bottom: (root.row-height - 32px) / 2; spacing: 4px; alignment: start;
+                                    if root.catalog: Tool { plain: true; icon: @image-url("icons/star.svg"); ink: row.selected ? #dc9212 : Ink.dim; active: row.selected; clicked => { root.row-action("star",i); } }
+                                    if root.catalog: Tool { label: "Войти"; icon: @image-url("icons/plug-zap.svg"); plain: true; ink: Ink.blue; clicked => { root.row-action("open",i); } }
+                                    if root.page == 3 || root.page == 5: Tool { label: row.mark; enabled: row.mark != ""; clicked => { root.row-action("open",i); } }
+                                    if root.page == 3 && row.mark != "": Tool { icon: @image-url("icons/folder-open.svg"); clicked => { root.row-action("save",i); } }
+                                    if root.page == 4 && root.transfers-page == 0: Tool { label: "Приоритет"; clicked => { root.row-action("priority",i); } }
+                                    if root.page == 4 && root.transfers-page == 0: Tool { icon: @image-url("icons/trash-2.svg"); clicked => { root.row-action("remove",i); } }
+                                    if root.page == 4 && root.transfers-page == 3: Tool { label: "Открыть папку"; clicked => { root.row-action("open",i); } }
+                                    if (root.page == 3 && row.key != "") || root.catalog: Tool { plain: true; icon: @image-url("icons/share-2.svg"); clicked => { root.row-action("copy",i); } }
+                                }
+                            }
+                            Rule { y: parent.height - 1px; }
+                        }
+                    }
+                }
+            }
+            if root.page == 2 && root.hubs.length == 0: Empty {
+                icon: @image-url("icons/messages-square.svg"); title: "Нет открытых хабов"; hint: "Выберите хаб или вставьте его адрес в верхнюю строку";
+                action: "Публичные хабы"; clicked => { root.navigate(0); }
+            }
+            if root.page == 2 && root.hubs.length > 0: HorizontalLayout {
+                VerticalLayout {
+                    HorizontalLayout { padding: 9px; spacing: 8px;
+                        Label { text: root.hub-status; color: root.online ? Ink.green : Ink.dim; }
+                        if root.hub-topic != "": Hint { text: root.hub-topic; }
+                        Field { width: 185px; hint: "Поиск по чату"; value <=> root.chat-filter; }
+                    }
+                    Rule {}
+                    chat := ListView {
+                        changed content-height => { self.content-y = min(0px,self.visible-height - self.content-height); }
+                        for m[i] in root.messages: Rectangle {
+                            height: max(42px, body.preferred-height + 30px);
+                            background: Ink.surface;
+                            HorizontalLayout { padding: 5px; padding-left: 12px; padding-right: 10px; spacing: 9px;
+                                if !root.compact: VerticalLayout { alignment: start; Avatar { item: m; diameter: 28px; } }
+                                VerticalLayout {
+                                    HorizontalLayout { height: 16px; spacing: 8px; alignment: start;
+                                        Label { text: m.detail; font-weight: 650; color: m.selected ? Ink.blue : Ink.green; max-width: 300px; }
+                                        Hint { text: m.first; width: 44px; }
+                                    }
+                                    body := Text { text: m.title; wrap: word-wrap; font-size: 13px; color: Ink.fg; }
+                                }
+                                if m.key != "": Tool { label: "В очередь"; clicked => { root.action("connect",m.key); } }
+                            }
+                        }
+                    }
+                    if root.recipient != "": Tool { label: "Лично · " + root.recipient; icon: @image-url("icons/x.svg"); clicked => { root.action("public",""); } }
+                    HorizontalLayout { padding: 9px; spacing: 6px;
+                        Field { value <=> root.draft; hint: "Сообщение"; accepted => { root.action("send",self.value); } }
+                        Tool { icon: @image-url("icons/paperclip.svg"); clicked => { root.action("attach",""); } }
+                        Tool { label: "Отправить"; enabled: root.online; primary: true; icon: @image-url("icons/send-horizontal.svg"); clicked => { root.action("send",root.draft); } }
+                    }
+                }
+                Rectangle { width: 5px; background: Ink.line;
+                    TouchArea { mouse-cursor: col-resize; moved => { if self.pressed { root.user-width = clamp(root.user-width + self.pressed-x - self.mouse-x,295px,root.width * 0.51); } } }
+                }
+                VerticalLayout { width: min(root.user-width, root.width * 0.51); padding: 10px; spacing: 6px;
+                    HorizontalLayout { spacing: 7px; height: 32px;
+                        Glyph { source: @image-url("icons/users.svg"); colorize: Ink.blue; }
+                        Label { text: "Участники · " + root.users.length; font-weight: 650; horizontal-stretch: 1; }
+                        Tool { icon: @image-url("icons/star.svg"); plain: true; active: root.only-favorites; clicked => { root.only-favorites = !root.only-favorites; root.action("redraw",""); } }
+                    }
+                    Field { value <=> root.user-filter; hint: "Ник, описание или страна"; icon: @image-url("icons/search.svg"); }
+                    HorizontalLayout { height: 23px; spacing: 6px; padding-right: 6px;
+                        for header[i] in ["Ник","Шара","Страна"]: Rectangle {
+                            min-width: i == 0 ? 80px : i == 1 ? 80px : 54px;
+                            max-width: i == 0 ? 10000px : i == 1 ? 80px : 54px;
+                            Hint { width: 100%; text: header + (root.user-sort == i ? " ↑" : root.user-sort == i + 3 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == i ? i + 3 : i; root.action("redraw",""); } }
+                        }
+                    }
+                    Rule {}
+                    ListView { for user[i] in root.users: Rectangle {
+                        height: root.compact ? 27px : 36px;
+                        background: u.has-hover || (root.member.key == user.key) ? Ink.tint : Ink.surface;
+                        HorizontalLayout { spacing: 6px; padding-right: 6px;
+                            VerticalLayout { alignment: center; Avatar { item: user; diameter: root.compact ? 21px : 26px; } }
+                            if user.favorite || user.muted: Glyph { width: 14px; source: user.muted ? @image-url("icons/eye-off.svg") : @image-url("icons/star.svg"); colorize: user.muted ? Ink.dim : #da971d; }
+                            Label { text: user.title; horizontal-stretch: 1; color: user.muted ? Ink.dim : user.role == "op" ? Ink.blue : Ink.fg; }
+                            Hint { text: user.first; width: 80px; }
+                            Hint { text: user.second; width: 54px; }
+                        }
+                        u := TouchArea {
+                            mouse-cursor: pointer;
+                            pointer-event(event) => {
+                                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                    root.show-member(user,self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                            clicked => { root.member = user; if self.mouse-x > self.width - 35px { root.show-member(user,self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y); } }
+                            double-clicked => { root.action("pm",user.key); }
+                        }
+                        if u.has-hover: Rectangle {
+                            x: parent.width - 35px; width: 35px; background: Ink.tint;
+                            Image { source: @image-url("icons/circle-ellipsis.svg"); width: 18px; height: 18px; colorize: Ink.blue; }
+                        }
+                    } }
+                    HorizontalLayout { spacing: 4px; height: 32px;
+                        Tool { label: "Действия"; icon: @image-url("icons/circle-ellipsis.svg"); enabled: root.users.length > 0;
+                            clicked => { root.show-member(root.member.key == "" ? root.users[0] : root.member, root.width - 270px, self.absolute-position.y - 345px); }
+                        }
+                        Hint { text: "или правая кнопка мыши"; }
+                    }
+                }
+            }
+            if root.page == 6: HorizontalLayout {
+                Rectangle { width: 205px; background: Ink.bg;
+                    ScrollView { VerticalLayout { padding: 14px; spacing: 5px; alignment: start;
+                        Heading { text: "Настройки"; height: 38px; }
+                        for name[i] in ["Профиль","Подключение","Загрузки и отдача","Общие папки","Интерфейс","Дополнительно","Импорт","О программе"]: Rectangle {
+                            height: 33px; border-radius: 6px;
+                            background: root.section == i || sel.has-hover ? Ink.tint : transparent;
+                            Glyph { x: 10px; height: 33px; source: [@image-url("icons/user-round.svg"),@image-url("icons/cable.svg"),@image-url("icons/download.svg"),@image-url("icons/folder.svg"),@image-url("icons/palette.svg"),@image-url("icons/sliders-horizontal.svg"),@image-url("icons/import.svg"),@image-url("icons/circle-help.svg")][i]; colorize: root.section == i ? Ink.blue : Ink.dim; }
+                            Label { x: 36px; width: parent.width - 39px; text: name; color: root.section == i ? Ink.blue : Ink.fg; font-weight: 550; }
+                            sel := TouchArea { clicked => { root.section = i; root.action("redraw",""); } }
+                        }
+                    } }
+                }
+                VerticalLayout {
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 20px; padding-right: max(20px, root.width - 1060px); spacing: 12px; alignment: start;
+                            if root.section == 0: VerticalLayout { spacing: 8px;
+                                Heading { text: "Личные данные"; }
+                                Label { text: "Ник"; } Field { value <=> root.nick; }
+                                Label { text: "Описание"; } Field { value <=> root.description; }
+                                Label { text: "Электронная почта"; } Field { value <=> root.email; }
+                            }
+                            if root.section == 1: VerticalLayout { spacing: 10px;
+                                Heading { text: "Входящие соединения"; }
+                                ComboBox { model: ["UPnP", "Прямое соединение", "Пассивный режим"]; current-index <=> root.mode; }
+                                if root.mode == 1: HorizontalLayout { spacing: 10px;
+                                    Label { text: "Внешний IPv4"; }
+                                    Field { value <=> root.external-ip; hint: "Публичный IPv4 или адрес переадресации"; }
+                                }
+                                HorizontalLayout { spacing: 10px;
+                                    Label { text: "TCP"; } Field { value <=> root.tcp; }
+                                    Label { text: "UDP"; } Field { value <=> root.udp; }
+                                    Label { text: "TLS"; } Field { value <=> root.tls; }
+                                }
+                                CheckBox { text: "Использовать DHT"; checked <=> root.dht; }
+                                Label { text: "Порт DHT"; } Field { value <=> root.dht-port; }
+                                Hint { text: "Изменения вступят в силу при следующем запуске."; }
+                            }
+                            if root.section == 2: VerticalLayout { spacing: 9px;
+                                Heading { text: "Папки и ограничения"; }
+                                Label { text: "Загрузки"; }
+                                HorizontalLayout { spacing: 8px; Field { value <=> root.download; } Tool { label: "Выбрать"; clicked => { root.action("download",""); } } }
+                                Label { text: "Незавершённые файлы"; }
+                                HorizontalLayout { spacing: 8px; Field { value <=> root.incomplete; } Tool { label: "Выбрать"; clicked => { root.action("incomplete",""); } } }
+                                Label { text: "Слоты отдачи"; } Field { value <=> root.slots; }
+                                Label { text: "Лимиты приёма и отдачи, КиБ/с · 0 без ограничений"; }
+                                HorizontalLayout { spacing: 8px; Field { value <=> root.dl-limit; } Field { value <=> root.ul-limit; } }
+                            }
+                            if root.section == 3: VerticalLayout { spacing: 8px;
+                                Heading { text: "Общие папки"; }
+                                HorizontalLayout { alignment: start; spacing: 8px;
+                                    Tool { label: "Добавить папку…"; primary: true; clicked => { root.action("share",""); } }
+                                    Tool { label: "Пересканировать"; clicked => { root.action("scan",""); } }
+                                }
+                                for entry[i] in root.rows: HorizontalLayout { height: 46px; spacing: 8px;
+                                    Pair { title: entry.title; detail: entry.detail; }
+                                    Tool { label: "Убрать из доступа"; clicked => { root.row-action("unshare",i); } }
+                                }
+                            }
+                            if root.section == 4: VerticalLayout { spacing: 12px;
+                                Heading { text: "Оформление"; }
+                                CheckBox { text: "Тёмная тема"; checked <=> root.dark; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Показывать изображения хабов"; checked <=> root.show-hub-images; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Загружать аватары участников чата"; checked <=> root.auto-user-avatars; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Компактные строки таблиц"; checked <=> root.compact; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Нижняя панель передач"; checked <=> root.dock; toggled => { root.save-layout(); } }
+                            }
+                            if root.section == 5: VerticalLayout { spacing: 10px;
+                                Heading { text: "Протоколы и базы данных"; }
+                                CheckBox { text: "Определять UTF-8 и Windows-1251 при подключении"; checked <=> root.detect-encoding; }
+                                if !root.detect-encoding: Label { text: "Кодировка NMDC при ручном выборе"; } if !root.detect-encoding: Field { value <=> root.encoding; }
+                                CheckBox { text: "Сжатие Zstandard"; checked <=> root.zstd; }
+                                CheckBox { text: "Перекрытие сегментов загрузки"; checked <=> root.overlap; }
+                                Tool { label: "Обновить GeoIP"; clicked => { root.action("geo",""); } }
+                            }
+                            if root.section == 6: VerticalLayout { spacing: 10px;
+                                Heading { text: "Импорт из DC++ и EiskaltDC++"; }
+                                Label { text: "Выберите папку с настройками, избранным и очередью XML."; }
+                                Tool { label: "Импортировать из папки…"; clicked => { root.action("import",""); } }
+                            }
+                            if root.section == 7: VerticalLayout { spacing: 10px;
+                                Heading { text: "FrostDC " + root.version; }
+                                Label { text: "Direct Connect   /   NMDC   /   ADC   /   ADCS   /   DHT"; }
+                                Label { text: "Rust · Slint · Lucide"; }
+                            }
+                        }
+                    }
+                    if root.section < 3 || root.section == 5: HorizontalLayout {
+                        padding: 12px; spacing: 8px; alignment: end;
+                        Tool { label: "Отменить"; clicked => { root.action("reset",""); } }
+                        Tool { label: "Сохранить"; primary: true; clicked => { root.action("save",""); } }
+                    }
+                }
+            }
+        }
+        if root.dock && root.page != 4 && root.page != 6: Rectangle {
+            height: min(root.dock-height, root.height * 0.32); background: Ink.surface;
+            VerticalLayout {
+                Rectangle { height: 5px; background: Ink.line;
+                    TouchArea { mouse-cursor: row-resize; moved => { if self.pressed { root.dock-height = clamp(root.dock-height + self.pressed-y - self.mouse-y,88px,root.height * 0.36); } } }
+                }
+                Rectangle { height: 32px; background: Ink.bg;
+                    HorizontalLayout { padding-left: 14px; padding-right: 8px;
+                        Label { horizontal-stretch: 1; text: "Передачи · " + root.activity.length; font-weight: 600; }
+                        Hint { text: "Прогресс"; width: 210px; }
+                        Hint { text: "Пользователь"; width: 155px; }
+                        Hint { text: "Скорость"; width: 120px; }
+                        Tool { plain: true; icon: @image-url("icons/x.svg"); clicked => { root.dock = false; root.save-layout(); } }
+                    }
+                }
+                ListView { for t in root.activity: HorizontalLayout {
+                    height: 28px; padding-left: 14px; padding-right: 43px;
+                    Label { horizontal-stretch: 1; text: t.title; }
+                    Rectangle { width: 210px; Rectangle { x: 0; width: 184px; height: 6px; border-radius: 3px; background: Ink.line;
+                        Rectangle { x: 0; width: parent.width * t.progress; background: Ink.blue; border-radius: 3px; }
+                    } }
+                    Hint { text: t.first; width: 155px; }
+                    Label { text: t.second; width: 120px; }
+                } }
+            }
+        }
+        Rule {}
+        Rectangle { height: 32px; background: Ink.bg;
+            HorizontalLayout { padding-left: 14px; padding-right: 10px; spacing: 10px;
+                VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.online ? Ink.green : Ink.dim; } }
+                Hint { horizontal-stretch: 1; text: root.network; }
+                Hint { text: root.stats; horizontal-alignment: right; }
+                Label { text: root.speed; width: 216px; horizontal-alignment: right; font-size: 12px; }
+                Tool { icon: @image-url("icons/panel-bottom.svg"); plain: true; active: root.dock; clicked => { root.dock = !root.dock; root.save-layout(); } }
+            }
+        }
+    }
+
+    if root.menu-open: Rectangle {
+        TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { root.menu-open = false; } } }
+        Rectangle {
+            x: clamp(root.menu-x, 6px, root.width - self.width - 6px);
+            y: clamp(root.menu-y, 6px, root.height - self.height - 6px);
+            width: 266px; height: 508px; background: Ink.surface;
+            border-radius: 8px; border-width: 1px; border-color: Ink.line;
+            drop-shadow-blur: 14px; drop-shadow-color: #0003; drop-shadow-offset-y: 3px;
+            TouchArea {}
+            VerticalLayout { padding: 9px; spacing: 2px;
+                HorizontalLayout { spacing: 8px; height: 42px;
+                    VerticalLayout { alignment: center; Avatar { item: root.member; } }
+                    Pair { title: root.member.title; detail: root.member.first + "  ·  " + root.member.second + (root.member.role == "op" ? "  ·  Оператор" : root.member.role == "bot" ? "  ·  Бот" : ""); }
+                }
+                Rule {}
+                if !root.command-menu: VerticalLayout { spacing: 2px;
+                for option in [
+                    {id:"pm", label:"Личное сообщение", icon:@image-url("icons/message-square.svg")},
+                    {id:"get-list", label:"Получить файллист", icon:@image-url("icons/download.svg")},
+                    {id:"browse-list", label:"Просмотреть файллист", icon:@image-url("icons/folder-open.svg")},
+                    {id:"get-avatar", label:"Загрузить аватар", icon:@image-url("icons/user-round.svg")},
+                    {id:"grant-slot", label:"Выдать слот на час", icon:@image-url("icons/upload.svg")},
+                    {id:"hub-commands", label:"Команды хаба", icon:@image-url("icons/list-ordered.svg")},
+                    {id:"mention", label:"Обратиться в чате", icon:@image-url("icons/at-sign.svg")},
+                    {id:"favorite-user", label:root.member.favorite ? "Убрать из избранного" : "Добавить в избранное", icon:@image-url("icons/star.svg")},
+                    {id:"mute", label:root.member.muted ? "Показывать сообщения" : "Игнорировать в чате", icon:root.member.muted ? @image-url("icons/eye.svg") : @image-url("icons/eye-off.svg")},
+                    {id:"nick", label:"Копировать ник", icon:@image-url("icons/copy.svg")},
+                    {id:"cid", label:"Копировать CID", icon:@image-url("icons/user-round-check.svg")},
+                    {id:"ip", label:"Копировать IP", icon:@image-url("icons/network.svg")},
+                    {id:"info", label:"Копировать сведения", icon:@image-url("icons/info.svg")}
+                ]: Rectangle {
+                    height: 32px; border-radius: 4px; background: choose.has-hover ? Ink.tint : transparent;
+                    opacity: choose.enabled ? 1 : 0.5;
+                    HorizontalLayout { spacing: 10px; padding-left: 8px;
+                        Glyph { source: option.icon; colorize: Ink.blue; }
+                        Label { text: option.label; horizontal-stretch: 1; }
+                    }
+                    choose := TouchArea {
+                        enabled: (option.id != "hub-commands" || root.user-commands.length > 0) && (option.id != "grant-slot" || root.member.third != "") && (option.id != "get-avatar" || root.member.avatar-available) && (option.id != "ip" || root.member.third != "") && (option.id != "cid" || root.member.number != "");
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if option.id == "hub-commands" { root.command-menu = true; }
+                            else { root.menu-open = false; root.action(option.id, root.member.key); }
+                        }
+                    }
+                }
+                }
+                if root.command-menu: VerticalLayout {
+                    spacing: 5px;
+                    Tool { label: "Назад"; icon: @image-url("icons/arrow-left.svg"); clicked => { root.command-menu = false; } }
+                    ListView {
+                        for command in root.user-commands: Tool {
+                            label: command;
+                            clicked => { root.menu-open = false; root.action("hub-user-command",command); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.command-prompt-open: Rectangle {
+        background: #0007;
+        TouchArea {}
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(460px, parent.width - 32px); height: 190px;
+            border-radius: 8px; border-width: 1px; border-color: Ink.line;
+            background: Ink.surface;
+            VerticalLayout {
+                padding: 18px; spacing: 10px;
+                Heading { text: root.command-prompt-label; height: 26px; }
+                Text { text: root.command-prompt-question; wrap: word-wrap; color: Ink.fg; font-size: 13px; vertical-stretch: 1; }
+                Field { value <=> root.command-prompt-value; accepted => { root.action("command-answer", ""); } }
+                HorizontalLayout {
+                    alignment: end; spacing: 6px;
+                    Tool { label: "Отмена"; clicked => { root.action("command-cancel", ""); } }
+                    Tool { label: "Продолжить"; primary: true; clicked => { root.action("command-answer", ""); } }
+                }
+            }
+        }
+    }
+
+}
