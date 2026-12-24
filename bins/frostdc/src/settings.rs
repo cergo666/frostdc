@@ -33,6 +33,20 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_show_hub_images(c.show_hub_images);
     ui.set_auto_user_avatars(c.auto_user_avatars);
     ui.set_dock(c.show_transfer_dock);
+    ui.set_catalog_sources(crate::models::strings(
+        std::iter::once("Все источники".to_owned()).chain(
+            c.hublist_servers.iter().enumerate().map(|(index, source)| {
+                let host = source
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(source)
+                    .split('/')
+                    .next()
+                    .unwrap_or(source);
+                format!("{} · {host}", index + 1)
+            }),
+        ),
+    ));
     ui.set_recent(crate::models::strings(
         std::iter::once("Недавние".to_owned()).chain(c.recent_hubs.clone()),
     ));

@@ -282,11 +282,18 @@ impl State {
                     "cid" => cid,
                     "ip" => ip,
                     _ => format!(
-                        "{nick}\n{hub}\n{}\n{} · {} слотов\nCID {cid}\nIP {ip}  {}",
-                        user.description,
-                        models::format_bytes(user.share_bytes),
-                        user.slots,
-                        user.country
+                        "{}\n{} · {}\nКлиент {} · {} · {}\n{} · {} слотов\nIP {} · {}\nCID {}\nEmail {}",
+                        user.nick, hub, user.description, user.client, user.connection,
+                        match (user.tcp_active, user.peer_tls) {
+                            (Some(true), true) => "Активный · TLS",
+                            (Some(false), true) => "Пассивный · TLS",
+                            (Some(true), false) => "Активный",
+                            (Some(false), false) => "Пассивный",
+                            (None, true) => "TLS",
+                            (None, false) => "Режим неизвестен",
+                        },
+                        models::format_bytes(user.share_bytes), user.slots, user.ip, user.country,
+                        user.cid, user.email,
                     ),
                 };
                 ensure!(!text.is_empty(), "Хаб не передал эти сведения");
@@ -516,11 +523,45 @@ impl State {
                 }
             }
             "refresh" if !ui.get_busy() => {
+                let source = if ui.get_page() == 0 {
+                    ui.get_catalog_source()
+                        .checked_sub(1)
+                        .and_then(|index| usize::try_from(index).ok())
+                } else {
+                    None
+                };
                 ui.set_busy(true);
                 tokio::spawn(async move {
-                    let (count, errors) = engine.refresh_hublists().await;
+                    let (count, errors) = engine.refresh_catalog_source(source).await;
                     let _ = tx.send(Event::Catalog(count, errors));
                 });
+            }
+            "save-favorite" => {
+                let key = ui.get_favorite_key().to_string();
+                let mut hub = self
+                    .snapshot
+                    .favorites
+                    .iter()
+                    .find(|hub| hub.address == key)
+                    .cloned()
+                    .context("Хаб удалён из избранного")?;
+                hub.name = ui.get_favorite_name().trim().to_owned();
+                hub.address = ui.get_favorite_address().trim().to_owned();
+                hub.nick = ui.get_favorite_nick().trim().to_owned();
+                hub.password = ui.get_favorite_password().to_string();
+                hub.encoding = ui.get_favorite_encoding().trim().to_owned();
+                hub.failover_addresses = ui
+                    .get_favorite_backups()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                hub.auto_connect = ui.get_favorite_autoconnect();
+                engine.update_favorite_hub(&key, hub)?;
+                self.snapshot = engine.snapshot();
+                ui.set_favorite_password("".into());
+                ui.set_favorite_editor(false);
             }
             "favorite" => {
                 ensure!(!value.is_empty(), "Введите адрес хаба в верхней строке");
@@ -700,6 +741,23 @@ impl State {
         let key = row.key.as_str();
         let engine = &self.engine;
         match command {
+            "edit-favorite" => {
+                let hub = self
+                    .snapshot
+                    .favorites
+                    .iter()
+                    .find(|hub| hub.address == key)
+                    .context("Хаб удалён из избранного")?;
+                ui.set_favorite_key(hub.address.clone().into());
+                ui.set_favorite_name(hub.name.clone().into());
+                ui.set_favorite_address(hub.address.clone().into());
+                ui.set_favorite_nick(hub.nick.clone().into());
+                ui.set_favorite_password(hub.password.clone().into());
+                ui.set_favorite_encoding(hub.encoding.clone().into());
+                ui.set_favorite_backups(hub.failover_addresses.join(", ").into());
+                ui.set_favorite_autoconnect(hub.auto_connect);
+                ui.set_favorite_editor(true);
+            }
             "star" if row.selected => engine.remove_favorite_hub(key)?,
             "star" => engine.add_favorite_hub(FavoriteHub {
                 name: row.title.to_string(),

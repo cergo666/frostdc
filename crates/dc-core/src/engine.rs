@@ -32,6 +32,14 @@ pub struct OnlineUser {
     pub cid: String,
     pub sid: Option<String>,
     pub description: String,
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub connection: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub peer_tls: bool,
     pub share_bytes: u64,
     pub slots: u32,
     pub ip: String,
@@ -92,6 +100,18 @@ pub struct HubSnapshot {
     pub avatar_extension: bool,
     #[serde(default)]
     pub nmdc_tls: bool,
+    #[serde(default)]
+    pub diagnostics: Vec<String>,
+}
+
+fn push_hub_diagnostic(hub: &mut HubSnapshot, message: &str) {
+    if hub.diagnostics.len() >= 128 {
+        hub.diagnostics.remove(0);
+    }
+    hub.diagnostics.push(format!(
+        "{}  {message}",
+        chrono::Local::now().format("%H:%M:%S")
+    ));
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,6 +170,10 @@ pub enum EngineEvent {
     },
     SearchResult(SearchResultItem),
     Log(String),
+    HubDiagnostic {
+        hub_url: String,
+        message: String,
+    },
 }
 
 struct EngineState {
@@ -268,6 +292,7 @@ impl DcEngine {
                         let Some(h) = st.hubs.get_mut(&hub_url) else {
                             continue;
                         };
+                        push_hub_diagnostic(h, &status);
                         h.status = status;
                         h.connected = connected;
                         if !connected {
@@ -329,6 +354,11 @@ impl DcEngine {
                         let mut st = st_agg.write();
                         if st.search_results.len() < 10_000 {
                             st.search_results.push(item);
+                        }
+                    }
+                    Ok(EngineEvent::HubDiagnostic { hub_url, message }) => {
+                        if let Some(hub) = st_agg.write().hubs.get_mut(&hub_url) {
+                            push_hub_diagnostic(hub, &message);
                         }
                     }
                     Ok(EngineEvent::Log(_)) => {}
@@ -704,6 +734,10 @@ impl DcEngineHandle {
             }
             let (_, share_bytes) = self.storage.share_stats().unwrap_or((0, 0));
             let fav = st.favorites.hubs.iter().find(|f| f.address == trimmed);
+            let catalog = st
+                .public_hubs
+                .iter()
+                .find(|hub| hub.address == trimmed || hub.secure_address == trimmed);
             let pid = Pid::from_str(&st.config.pid).unwrap_or_else(|_| Pid::generate());
             let hub_cfg = HubConfig {
                 transfers: self.transfers.clone(),
@@ -727,7 +761,17 @@ impl DcEngineHandle {
                     .unwrap_or_else(|| {
                         let label = &st.config.default_nmdc_encoding;
                         if st.config.detect_nmdc_encoding && label.eq_ignore_ascii_case("UTF-8") {
-                            "auto".into()
+                            catalog
+                                .map(|hub| hub.encoding.trim())
+                                .filter(|encoding| {
+                                    !encoding.is_empty() && !encoding.eq_ignore_ascii_case("auto")
+                                })
+                                .map(|encoding| {
+                                    dc_proto::NmdcEncoding::from_label(encoding)
+                                        .label()
+                                        .to_owned()
+                                })
+                                .unwrap_or_else(|| "auto".into())
                         } else {
                             label.clone()
                         }
@@ -750,6 +794,7 @@ impl DcEngineHandle {
                     topic: String::new(),
                     avatar_extension: false,
                     nmdc_tls: false,
+                    diagnostics: Vec::new(),
                 });
             hub_cfg
         };
@@ -970,10 +1015,40 @@ impl DcEngineHandle {
     }
 
     pub async fn refresh_hublists(&self) -> (usize, Vec<String>) {
-        let urls = self.state.read().config.hublist_servers.clone();
-        let (entries, mut errors) = fetch_hublists(&urls).await;
+        self.refresh_catalog_source(None).await
+    }
+
+    pub async fn refresh_catalog_source(&self, source: Option<usize>) -> (usize, Vec<String>) {
+        let configured = self.state.read().config.hublist_servers.clone();
+        let urls = match source {
+            Some(index) => match configured.get(index) {
+                Some(url) => vec![url.clone()],
+                None => return (0, vec!["Источник каталога больше не настроен".to_owned()]),
+            },
+            None => configured,
+        };
+        let (mut entries, mut errors) = fetch_hublists(&urls).await;
         let count = entries.len();
         if count > 0 {
+            let mut state = self.state.write();
+            if source.is_some() {
+                let displayed_addresses: std::collections::HashSet<_> = entries
+                    .iter()
+                    .map(|entry| entry.address.to_ascii_lowercase())
+                    .collect();
+                entries.extend(
+                    state
+                        .public_hubs
+                        .iter()
+                        .filter(|entry| {
+                            entry.source_url != urls[0]
+                                && !displayed_addresses
+                                    .contains(&entry.address.to_ascii_lowercase())
+                        })
+                        .cloned(),
+                );
+                entries.sort_by(|a, b| b.users.cmp(&a.users).then_with(|| a.name.cmp(&b.name)));
+            }
             let path = self.paths.hublists_dir.join("catalog.json");
             match serde_json::to_vec(&entries) {
                 Ok(data) => {
@@ -986,7 +1061,7 @@ impl DcEngineHandle {
                 }
                 Err(error) => errors.push(error.to_string()),
             }
-            self.state.write().public_hubs = entries;
+            state.public_hubs = entries;
         }
         (count, errors)
     }
@@ -1055,6 +1130,36 @@ impl DcEngineHandle {
 
     pub fn config(&self) -> AppConfig {
         self.state.read().config.clone()
+    }
+
+    pub fn update_favorite_hub(
+        &self,
+        original: &str,
+        updated: FavoriteHub,
+    ) -> Result<(), CoreError> {
+        dc_proto::HubUrl::parse(&updated.address)?;
+        for address in &updated.failover_addresses {
+            dc_proto::HubUrl::parse(address)?;
+        }
+        let mut state = self.state.write();
+        let mut favorites = state.favorites.clone();
+        let index = favorites
+            .hubs
+            .iter()
+            .position(|hub| hub.address == original)
+            .ok_or_else(|| CoreError::Hub("Хаб удалён из избранного".into()))?;
+        if favorites
+            .hubs
+            .iter()
+            .enumerate()
+            .any(|(i, hub)| i != index && hub.address == updated.address)
+        {
+            return Err(CoreError::Hub("Этот адрес уже есть в избранном".into()));
+        }
+        favorites.hubs[index] = updated;
+        favorites.save(&self.paths.favorites_file)?;
+        state.favorites = favorites;
+        Ok(())
     }
 
     pub fn remove_favorite_hub(&self, address: &str) -> Result<(), CoreError> {

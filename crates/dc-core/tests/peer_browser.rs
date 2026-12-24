@@ -67,6 +67,7 @@ async fn nmdc_browser_fetches_filelist_and_advertised_avatar() {
         let announced = hash.clone();
         let cid = Pid::generate().to_cid().to_base32();
         let list = list_payload(&cid);
+        let reported_address = url.clone();
         let hub_task = tokio::spawn(async move {
             let mut socket = BufReader::new(hub.accept().await.unwrap().0);
             socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
@@ -74,6 +75,9 @@ async fn nmdc_browser_fetches_filelist_and_advertised_avatar() {
             socket.get_mut().write_all(b"$Supports Avatar|$Hello Tester|").await.unwrap();
             let info = read_until(&mut socket, b'|', b"$MyINFO ").await;
             assert!(String::from_utf8_lossy(&info).contains(">$ $"));
+            socket.get_mut().write_all(b"$GetHubURL|").await.unwrap();
+            let response = read_until(&mut socket, b'|', b"$MyHubURL ").await;
+            assert_eq!(response, format!("$MyHubURL {reported_address}|").as_bytes());
             socket.get_mut().write_all(format!("$Avatar Peer {announced}$$|$MyINFO $ALL Peer <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$123$|").as_bytes()).await.unwrap();
             socket.get_mut().write_all(
                 b"$UserCommand 1 2 Info$<Tester> +info %[nick] %[line:Reason]&#124;|"

@@ -188,7 +188,8 @@ async fn run_hub_loop(
                         .await
                     } else {
                         run_nmdc_session(
-                            tls_stream, &cfg, &geoip, &storage, &indexer, &events, &mut rx,
+                            tls_stream, &cfg, &hub_url, &geoip, &storage, &indexer, &events,
+                            &mut rx,
                         )
                         .await
                     }
@@ -209,7 +210,10 @@ async fn run_hub_loop(
         } else if hub_url.protocol.is_adc() {
             run_adc_session(tcp, &cfg, &geoip, &storage, &events, &on_dht_peer, &mut rx).await
         } else {
-            run_nmdc_session(tcp, &cfg, &geoip, &storage, &indexer, &events, &mut rx).await
+            run_nmdc_session(
+                tcp, &cfg, &hub_url, &geoip, &storage, &indexer, &events, &mut rx,
+            )
+            .await
         };
 
         if should_stop {
@@ -348,6 +352,19 @@ fn peer_address(ip: &str, port: u16, allow_private: bool) -> Option<SocketAddr> 
         .then_some(SocketAddr::new(ip, port))
 }
 
+fn report_hub_command(
+    events: &broadcast::Sender<EngineEvent>,
+    hub: &str,
+    outbound: bool,
+    command: &str,
+) {
+    let arrow = if outbound { "→" } else { "←" };
+    let _ = events.send(EngineEvent::HubDiagnostic {
+        hub_url: hub.to_owned(),
+        message: format!("{arrow} {command}"),
+    });
+}
+
 fn nmdc_myinfo(cfg: &HubConfig, active: bool) -> String {
     let mode = if active { 'A' } else { 'P' };
     format!(
@@ -361,9 +378,68 @@ fn nmdc_myinfo(cfg: &HubConfig, active: bool) -> String {
     )
 }
 
+#[derive(Default)]
+struct NmdcSearchRules {
+    min_chars: usize,
+    max_bytes: usize,
+    min_share: u64,
+    interval: i32,
+    burst: usize,
+    sent: std::collections::VecDeque<Instant>,
+}
+
+impl NmdcSearchRules {
+    fn parse(payload: &str) -> Self {
+        let mut rules = Self {
+            burst: 1,
+            ..Self::default()
+        };
+        for part in payload.split("$$") {
+            let Some((key, value)) = part.split_once(' ') else {
+                continue;
+            };
+            let value = value.trim();
+            match key {
+                "Min" => rules.min_chars = value.parse().unwrap_or_default(),
+                "Max" => rules.max_bytes = value.parse().unwrap_or_default(),
+                "Share" => rules.min_share = value.parse().unwrap_or_default(),
+                "IntPas" => rules.interval = value.parse().unwrap_or_default(),
+                "Num" => rules.burst = value.parse::<usize>().unwrap_or(1).clamp(1, 1000),
+                _ => {}
+            }
+        }
+        rules
+    }
+
+    fn allow(&mut self, chars: usize, bytes: usize, share: u64) -> Result<(), &'static str> {
+        if self.interval < 0 {
+            return Err("Хаб отключил пассивный поиск");
+        }
+        if share < self.min_share {
+            return Err("Хаб требует больший объём общих файлов для поиска");
+        }
+        if chars < self.min_chars {
+            return Err("Поисковый запрос короче допустимого на хабе");
+        }
+        if self.max_bytes != 0 && bytes > self.max_bytes {
+            return Err("Команда поиска превышает ограничение хаба");
+        }
+        if self.interval != 0 {
+            let window = Duration::from_secs(self.interval as u64);
+            self.sent.retain(|instant| instant.elapsed() < window);
+            if self.sent.len() >= self.burst {
+                return Err("Хаб ограничивает частоту поиска");
+            }
+            self.sent.push_back(Instant::now());
+        }
+        Ok(())
+    }
+}
+
 async fn run_nmdc_session<S>(
     mut stream: S,
     cfg: &HubConfig,
+    connected_url: &HubUrl,
     geoip: &GeoIpService,
     storage: &Storage,
     indexer: &ShareIndexer,
@@ -382,6 +458,7 @@ where
     let mut users: HashMap<String, OnlineUser> = HashMap::new();
     let mut sent_nick = false;
     let mut advertised_active = false;
+    let mut search_rules = NmdcSearchRules::default();
 
     let mut commands = std::collections::BTreeMap::<String, String>::new();
     let mut avatar_supported = false;
@@ -430,6 +507,7 @@ where
                             }
                             match cfg.transfers.expect_nmdc(ip, secure) {
                                 Ok(receiver) => {
+                                    report_hub_command(events, &cfg.url, true, "$ConnectToMe");
                                     let suffix = if secure { "S" } else { "" };
                                     if stream.write_all(&enc.encode(&format!("$ConnectToMe {nick} {addr}{suffix}|"))).await.is_err() { return false; }
                                     let manager = cfg.transfers.clone();
@@ -452,6 +530,7 @@ where
                             let _ = reply.send(Err(request_error("Оба участника в пассивном режиме NMDC. Нужен доступный входящий порт")));
                             continue;
                         }
+                        report_hub_command(events, &cfg.url, true, "$RevConnectToMe");
                         let line = format!("$RevConnectToMe {} {nick}|", cfg.nick);
                         if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
                         request = Some(PeerRequest { nick, identifier, reply, deadline: Instant::now() + Duration::from_secs(30) });
@@ -474,13 +553,23 @@ where
                         }
                     }
                     HubCommand::Search { text, tth, .. } => {
-                        let line = if let Some(h) = tth {
+                        let line = if let Some(ref h) = tth {
                             format!("$Search Hub:{} F?T?0?9?TTH:{h}|", cfg.nick)
                         } else {
-                            let q = text.replace(' ', "$");
+                            let q = dc_proto::escape_nmdc(&text).replace(' ', "$");
                             format!("$Search Hub:{} F?F?0?1?{q}|", cfg.nick)
                         };
-                        if stream.write_all(&enc.encode(&line)).await.is_err() {
+                        let bytes = enc.encode(&line);
+                        let chars = tth.as_ref().map_or_else(|| text.trim().chars().count(), |hash| hash.len() + 4);
+                        let share = storage.share_stats().map_or(cfg.share_bytes, |(_, bytes)| bytes);
+                        if let Err(reason) = search_rules.allow(chars, bytes.len().saturating_sub(1), share) {
+                            let _ = events.send(EngineEvent::Chat(ChatMessage {
+                                hub_url: cfg.url.clone(), from: "FrostDC".into(), to: None,
+                                text: reason.into(), timestamp: Utc::now().timestamp(), is_pm: false,
+                            }));
+                            continue;
+                        }
+                        if stream.write_all(&bytes).await.is_err() {
                             return false;
                         }
                     }
@@ -509,13 +598,19 @@ where
                             detecting = false;
                         }
                     }
+                    let name = frame.split(|&byte| byte == b' ').next().unwrap_or_default();
+                    if matches!(name, b"$Lock" | b"$Supports" | b"$Hello" | b"$GetPass" | b"$BadPass" | b"$ConnectToMe" | b"$RevConnectToMe" | b"$SearchRule" | b"$GetHubURL" | b"$ForceMove" | b"$HubIsFull") {
+                        if let Ok(name) = std::str::from_utf8(name) {
+                            report_hub_command(events, &cfg.url, false, name);
+                        }
+                    }
                     let frame_encoding = if cfg.encoding.eq_ignore_ascii_case("auto") && frame.starts_with(b"$SR ") {
                         detect_charset(frame).unwrap_or_else(|| enc.clone())
                     } else { enc.clone() };
                     match NmdcCommand::parse_bytes(frame, &frame_encoding) {
                         NmdcCommand::Lock { lock, .. } => {
                             if is_extended_lock(&lock) {
-                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic|").await;
+                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL SearchRule|").await;
                             }
                             let key = lock_to_key(&lock);
                             let mut key_cmd = b"$Key ".to_vec();
@@ -587,6 +682,15 @@ where
                                 }
                                 publish_commands(events, &cfg.url, &commands);
                             }
+                        }
+                        NmdcCommand::Raw(line) if line == "$GetHubURL" => {
+                            let mut address = connected_url.clone();
+                            address.keyprint = None;
+                            let line = format!("$MyHubURL {}|", address.normalized());
+                            if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                        }
+                        NmdcCommand::Raw(line) if line == "$SearchRule" || line.starts_with("$SearchRule ") => {
+                            search_rules = NmdcSearchRules::parse(line.strip_prefix("$SearchRule ").unwrap_or(""));
                         }
                         NmdcCommand::Raw(line) if line.starts_with("$HubTopic ") => {
                             let topic = dc_proto::unescape_nmdc(line.trim_start_matches("$HubTopic "));
@@ -673,6 +777,10 @@ where
                                 cid,
                                 sid: None,
                                 description: info.description,
+                                client: info.tag.trim_matches(['<', '>']).to_owned(),
+                                connection: info.connection,
+                                email: info.email,
+                                peer_tls: info.flag & 0x10 != 0,
                                 share_bytes: info.share_size,
                                 slots: info.slots.unwrap_or(0),
                                 tcp_active: info.active,
@@ -1257,6 +1365,20 @@ fn match_adc_search(storage: &Storage, msg: &AdcMessage) -> Vec<HashedFileRecord
 #[cfg(test)]
 mod charset_tests {
     use super::*;
+    #[test]
+    fn enforces_passive_search_rules_without_counting_rejected_queries() {
+        let mut rules = NmdcSearchRules::parse("Min 4$$Max 60$$Share 10$$Num 2$$IntPas 20");
+        assert!(rules.allow(3, 40, 10).is_err());
+        assert!(rules.allow(4, 61, 10).is_err());
+        assert!(rules.allow(4, 40, 9).is_err());
+        assert!(rules.allow(4, 40, 10).is_ok());
+        assert!(rules.allow(4, 40, 10).is_ok());
+        assert!(rules.allow(4, 40, 10).is_err());
+        assert!(NmdcSearchRules::parse("IntPas -1")
+            .allow(10, 40, 10)
+            .is_err());
+    }
+
     #[test]
     fn detect_only_text_frames() {
         assert!(detect_charset(b"$Lock abc\xff").is_none());

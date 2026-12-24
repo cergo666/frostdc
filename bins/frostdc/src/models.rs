@@ -73,7 +73,15 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
     };
     let favorites: HashSet<_> = s.favorites.iter().map(|h| h.address.as_str()).collect();
     let mut list = Vec::new();
+    let source = ui
+        .get_catalog_source()
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| s.config.hublist_servers.get(index));
     for h in &s.public_hubs {
+        if ui.get_page() == 0 && source.is_some_and(|url| h.source_url != *url) {
+            continue;
+        }
         let favorite = favorites.contains(h.address.as_str());
         if (ui.get_page() == 1 && !favorite)
             || !matches(&h.name, &h.address, &h.country, &h.description)
@@ -81,18 +89,16 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
             continue;
         }
         let mut row = hub_row(&h.name, &h.address, &h.description, favorite);
+        row.secure_address = h.secure_address.clone().into();
+        if !h.software.is_empty() {
+            row.detail = format!("{} · {}", row.detail, h.software).into();
+        }
         if ui.get_show_hub_images() {
             row.picture = state.avatars.get(&h.image_url).cloned().unwrap_or_default();
         }
         row.first = h.users.to_string().into();
         row.second = format_bytes(h.shared_bytes).into();
-        row.third = match h.country.as_str() {
-            "Russian Federation" => "Россия",
-            "United States" => "США",
-            "United Kingdom" => "Британия",
-            v => v,
-        }
-        .into();
+        row.third = dc_core::geoip::normalize_country(&h.country).1.into();
         row.number = h.shared_bytes.to_string().into();
         list.push(row);
     }
@@ -393,6 +399,29 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 .chain(s.hubs.iter().filter(|h| h.connected).map(|h| h.url.clone())),
         ));
     }
+    if ui.get_page() == 6 && ui.get_section() == 8 {
+        let records = s
+            .hubs
+            .iter()
+            .filter(|hub| {
+                ui.get_diagnostics_hub().is_empty() || hub.url == ui.get_diagnostics_hub().as_str()
+            })
+            .flat_map(|hub| {
+                hub.diagnostics
+                    .iter()
+                    .rev()
+                    .map(move |line| format!("{} · {line}", hub.name))
+            })
+            .collect::<Vec<_>>();
+        if !ui
+            .get_diagnostics()
+            .iter()
+            .map(|line| line.to_string())
+            .eq(records.iter().cloned())
+        {
+            ui.set_diagnostics(strings(records));
+        }
+    }
     let page = ui.get_page();
     let filter = ui.get_filter().trim().to_lowercase();
     ui.set_online(connected > 0);
@@ -490,7 +519,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                         second: if u.country.is_empty() {
                             "—".into()
                         } else {
-                            u.country.clone().into()
+                            dc_core::geoip::normalize_country(&u.country).1.into()
                         },
                         third: u.ip.clone().into(),
                         ..Default::default()

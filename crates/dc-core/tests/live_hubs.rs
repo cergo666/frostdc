@@ -5,6 +5,22 @@ use std::time::Duration;
 #[tokio::test]
 #[ignore = "connects to public hubs configured via FROSTDC_LIVE_HUBS"]
 async fn public_login() {
+    if let Ok(source) = std::env::var("FROSTDC_LIVE_CATALOG") {
+        let (entries, errors) = dc_core::hublist::fetch_hublists(&[source]).await;
+        println!(
+            "Catalog: {} entries, {} with encoding, {} with TLS address",
+            entries.len(),
+            entries
+                .iter()
+                .filter(|entry| !entry.encoding.is_empty())
+                .count(),
+            entries
+                .iter()
+                .filter(|entry| !entry.secure_address.is_empty())
+                .count()
+        );
+        assert!(!entries.is_empty(), "{errors:?}");
+    }
     let endpoints = std::env::var("FROSTDC_LIVE_HUBS").expect("set FROSTDC_LIVE_HUBS");
     let folder = tempfile::tempdir().unwrap();
     let paths = AppPaths::discover(Some(folder.path()));

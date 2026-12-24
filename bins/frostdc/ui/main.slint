@@ -1,7 +1,7 @@
 import { ListView, ScrollView, ComboBox, CheckBox, Palette } from "std-widgets.slint";
 
 export struct Entry {
-    title: string, detail: string, first: string, second: string, third: string,
+    title: string, detail: string, first: string, second: string, third: string, secure-address: string,
     picture: image, avatar-available: bool, role: string, favorite: bool, muted: bool, key: string, number: string, mark: string, selected: bool, tone: int, progress: float,
 }
 global Ink {
@@ -55,6 +55,7 @@ component Tool inherits Rectangle {
 component Field inherits Rectangle {
     in-out property <string> value <=> edit.text;
     in property <string> hint;
+    in property <bool> mask-input;
     in property <image> icon;
     callback accepted;
     forward-focus: edit;
@@ -67,7 +68,7 @@ component Field inherits Rectangle {
         Rectangle {
             clip: true;
             if edit.text == "": Label { text: root.hint; color: Ink.dim; width: 100%; horizontal-alignment: left; }
-            edit := TextInput { single-line: true; color: Ink.fg; font-size: 13px; vertical-alignment: center; accepted => { root.accepted(); } }
+            edit := TextInput { single-line: true; input-type: root.mask-input ? InputType.password : InputType.text; color: Ink.fg; font-size: 13px; vertical-alignment: center; accepted => { root.accepted(); } }
         }
         if edit.text != "": Rectangle {
             width: 16px;
@@ -136,7 +137,11 @@ export component MainWindow inherits Window {
     in-out property <string> max-size;
     in-out property <bool> free-only;
     in-out property <int> file-type;
+    in-out property <int> catalog-source;
+    in property <[string]> catalog-sources;
     in-out property <int> protocol;
+    in-out property <string> diagnostics-hub;
+    in property <[string]> diagnostics;
     in-out property <int> sort;
     in-out property <string> user-filter;
     in-out property <string> draft;
@@ -193,6 +198,15 @@ export component MainWindow inherits Window {
     property <length> dock-height: 136px;
     property <length> user-width: clamp(root.width * 0.29, 325px, 560px);
     in-out property <int> user-sort;
+    in-out property <bool> favorite-editor;
+    in property <string> favorite-key;
+    in-out property <string> favorite-name;
+    in-out property <string> favorite-address;
+    in-out property <string> favorite-nick;
+    in-out property <string> favorite-password;
+    in-out property <string> favorite-encoding;
+    in-out property <string> favorite-backups;
+    in-out property <bool> favorite-autoconnect;
     in-out property <bool> only-favorites;
     in-out property <bool> detect-encoding;
     in-out property <Entry> member;
@@ -287,6 +301,10 @@ export component MainWindow inherits Window {
                     Hint { text: root.detail; width: 104px; }
                     Field { value <=> root.filter; hint: "Название, страна или адрес"; icon: @image-url("icons/search.svg"); }
                     ComboBox { width: 150px; model: ["Все протоколы", "NMDC", "ADC"]; current-index <=> root.protocol; }
+                    if root.page == 0: ComboBox {
+                        width: 156px; model: root.catalog-sources; current-index <=> root.catalog-source;
+                        selected(_) => { root.action("redraw",""); }
+                    }
                     if root.page == 0: Tool { icon: @image-url("icons/refresh-cw.svg"); label: root.busy ? "Загрузка…" : "Обновить"; enabled: !root.busy; clicked => { root.action("refresh",""); } }
                     if root.page == 1: Tool { icon: @image-url("icons/plus.svg"); label: "Добавить адрес"; clicked => { root.action("favorite", root.address); } }
                 }
@@ -367,6 +385,8 @@ export component MainWindow inherits Window {
                                 Label { width: 104px; text: row.third; color: Ink.dim; }
                                 HorizontalLayout { width: 175px; padding-top: (root.row-height - 32px) / 2; padding-bottom: (root.row-height - 32px) / 2; spacing: 4px; alignment: start;
                                     if root.catalog: Tool { plain: true; icon: @image-url("icons/star.svg"); ink: row.selected ? #dc9212 : Ink.dim; active: row.selected; clicked => { root.row-action("star",i); } }
+                                    if root.page == 1: Tool { plain: true; icon: @image-url("icons/settings-2.svg"); clicked => { root.row-action("edit-favorite",i); } }
+                                    if root.catalog && row.secure-address != "" && row.secure-address != row.key: Tool { label: "TLS"; plain: true; clicked => { root.action("connect",row.secure-address); } }
                                     if root.catalog: Tool { label: "Войти"; icon: @image-url("icons/plug-zap.svg"); plain: true; ink: Ink.blue; clicked => { root.row-action("open",i); } }
                                     if root.page == 3 || root.page == 5: Tool { label: row.mark; enabled: row.mark != ""; clicked => { root.row-action("open",i); } }
                                     if root.page == 3 && row.mark != "": Tool { icon: @image-url("icons/folder-open.svg"); clicked => { root.row-action("save",i); } }
@@ -474,10 +494,10 @@ export component MainWindow inherits Window {
                 Rectangle { width: 205px; background: Ink.bg;
                     ScrollView { VerticalLayout { padding: 14px; spacing: 5px; alignment: start;
                         Heading { text: "Настройки"; height: 38px; }
-                        for name[i] in ["Профиль","Подключение","Загрузки и отдача","Общие папки","Интерфейс","Дополнительно","Импорт","О программе"]: Rectangle {
+                        for name[i] in ["Профиль","Подключение","Загрузки и отдача","Общие папки","Интерфейс","Дополнительно","Импорт","О программе","Диагностика"]: Rectangle {
                             height: 33px; border-radius: 6px;
                             background: root.section == i || sel.has-hover ? Ink.tint : transparent;
-                            Glyph { x: 10px; height: 33px; source: [@image-url("icons/user-round.svg"),@image-url("icons/cable.svg"),@image-url("icons/download.svg"),@image-url("icons/folder.svg"),@image-url("icons/palette.svg"),@image-url("icons/sliders-horizontal.svg"),@image-url("icons/import.svg"),@image-url("icons/circle-help.svg")][i]; colorize: root.section == i ? Ink.blue : Ink.dim; }
+                            Glyph { x: 10px; height: 33px; source: [@image-url("icons/user-round.svg"),@image-url("icons/cable.svg"),@image-url("icons/download.svg"),@image-url("icons/folder.svg"),@image-url("icons/palette.svg"),@image-url("icons/sliders-horizontal.svg"),@image-url("icons/import.svg"),@image-url("icons/circle-help.svg"),@image-url("icons/network.svg")][i]; colorize: root.section == i ? Ink.blue : Ink.dim; }
                             Label { x: 36px; width: parent.width - 39px; text: name; color: root.section == i ? Ink.blue : Ink.fg; font-weight: 550; }
                             sel := TouchArea { clicked => { root.section = i; root.action("redraw",""); } }
                         }
@@ -550,6 +570,15 @@ export component MainWindow inherits Window {
                                 Heading { text: "Импорт из DC++ и EiskaltDC++"; }
                                 Label { text: "Выберите папку с настройками, избранным и очередью XML."; }
                                 Tool { label: "Импортировать из папки…"; clicked => { root.action("import",""); } }
+                            }
+                            if root.section == 8: VerticalLayout { spacing: 10px;
+                                Heading { text: "Журнал подключений"; }
+                                ComboBox {
+                                    model: root.targets;
+                                    selected(value) => { root.diagnostics-hub = value == "Все хабы" ? "" : value; }
+                                }
+                                if root.diagnostics.length == 0: Label { text: "Событий подключения пока нет"; }
+                                for line in root.diagnostics: Label { text: line; height: 23px; }
                             }
                             if root.section == 7: VerticalLayout { spacing: 10px;
                                 Heading { text: "FrostDC " + root.version; }
@@ -682,6 +711,40 @@ export component MainWindow inherits Window {
                     alignment: end; spacing: 6px;
                     Tool { label: "Отмена"; clicked => { root.action("command-cancel", ""); } }
                     Tool { label: "Продолжить"; primary: true; clicked => { root.action("command-answer", ""); } }
+                }
+            }
+        }
+    }
+
+    if root.favorite-editor: Rectangle {
+        background: #0007;
+        TouchArea {}
+        Rectangle {
+            width: min(530px, parent.width - 30px); height: min(472px, parent.height - 30px);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            border-radius: 8px; border-width: 1px; border-color: Ink.line; background: Ink.surface;
+            VerticalLayout { padding: 18px; spacing: 10px;
+                Heading { text: "Избранный хаб"; height: 28px; }
+                ScrollView {
+                    VerticalLayout { spacing: 7px; alignment: start;
+                        Label { text: "Название и адрес"; }
+                        Field { value <=> root.favorite-name; hint: "Название"; }
+                        Field { value <=> root.favorite-address; hint: "Адрес"; }
+                        Label { text: "Данные для входа"; }
+                        HorizontalLayout { spacing: 8px;
+                            Field { value <=> root.favorite-nick; hint: "Ник по умолчанию"; }
+                            Field { value <=> root.favorite-password; hint: "Пароль"; mask-input: true; }
+                        }
+                        Label { text: "Резервные адреса через запятую"; }
+                        Field { value <=> root.favorite-backups; hint: "Резервные адреса"; }
+                        Label { text: "Кодировка NMDC"; }
+                        Field { value <=> root.favorite-encoding; hint: "По настройкам приложения"; }
+                        CheckBox { text: "Подключать при запуске"; checked <=> root.favorite-autoconnect; }
+                    }
+                }
+                HorizontalLayout { alignment: end; spacing: 8px;
+                    Tool { label: "Отмена"; clicked => { root.favorite-password = ""; root.favorite-editor = false; } }
+                    Tool { label: "Сохранить"; primary: true; clicked => { root.action("save-favorite", ""); } }
                 }
             }
         }

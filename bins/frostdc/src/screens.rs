@@ -181,7 +181,7 @@ fn check_layouts() {
         ui.set_dark(dark);
         for (w, h) in [(955, 580), (1220, 770), (1920, 1080)] {
             window.set_size(PhysicalSize::new(w, h));
-            for i in 0..17 {
+            for i in 0..18 {
                 let page = match i {
                     0..=3 => i,
                     4..=7 => 4,
