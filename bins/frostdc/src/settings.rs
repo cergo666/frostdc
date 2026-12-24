@@ -30,9 +30,14 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_overlap(c.overlap_chunks);
     ui.set_dark(c.dark_theme);
     ui.set_compact(c.compact_ui);
+    ui.set_log_public_chats(c.log_public_chats);
+    ui.set_log_private_chats(c.log_private_chats);
     ui.set_show_hub_images(c.show_hub_images);
     ui.set_auto_user_avatars(c.auto_user_avatars);
     ui.set_dock(c.show_transfer_dock);
+    ui.set_dock_height(c.transfer_dock_height.clamp(88, 680) as f32);
+    ui.set_dock_eta(c.transfer_dock_eta);
+    ui.set_dock_size(c.transfer_dock_size);
     ui.set_catalog_sources(crate::models::strings(
         std::iter::once("Все источники".to_owned()).chain(
             c.hublist_servers.iter().enumerate().map(|(index, source)| {

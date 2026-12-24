@@ -38,6 +38,8 @@ pub struct State {
     manual_peer_jobs: usize,
     avatar_job: Option<tokio::task::JoinHandle<()>>,
     pub muted: std::collections::HashSet<Chat>,
+    pub pinned_pm: std::collections::HashSet<Chat>,
+    pub closed_pm: HashMap<Chat, i64>,
     drafts: HashMap<Chat, String>,
     files: HashMap<String, DirectoryNode>,
     path: Vec<String>,
@@ -59,6 +61,11 @@ impl State {
         self.drafts.insert(chat_key(ui), ui.get_draft().to_string());
         ui.set_menu_open(false);
         ui.set_hub(url.into());
+        if !recipient.is_empty() {
+            let key = (url.to_owned(), recipient.to_owned());
+            self.closed_pm.remove(&key);
+            self.pinned_pm.insert(key);
+        }
         ui.set_recipient(recipient.into());
         ui.set_draft(self.drafts.remove(&chat_key(ui)).unwrap_or_default().into());
         ui.set_chat_filter("".into());
@@ -488,6 +495,16 @@ impl State {
                     engine.disconnect_hub(&url).await;
                 });
             }
+            "pm-tab" => self.switch_chat(ui, &ui.get_hub(), value),
+            "close-pm-tab" => {
+                let hub = ui.get_hub().to_string();
+                let key = (hub.clone(), value.to_owned());
+                self.pinned_pm.remove(&key);
+                self.closed_pm.insert(key, chrono::Utc::now().timestamp());
+                if ui.get_recipient().as_str() == value {
+                    self.switch_chat(ui, &hub, "");
+                }
+            }
             "public" => self.switch_chat(ui, &ui.get_hub(), ""),
             "send" => {
                 ensure!(
@@ -522,6 +539,23 @@ impl State {
                     );
                 }
             }
+            "probe-ports" => {
+                let hub = ui.get_diagnostics_hub().to_string();
+                let hub = if hub.is_empty() {
+                    ui.get_hub().to_string()
+                } else {
+                    hub
+                };
+                ensure!(!hub.is_empty(), "Выберите подключённый NMDC-хаб");
+                tokio::spawn(async move {
+                    let result = engine.probe_nmdc_ports(&hub).await;
+                    let message = match result {
+                        Ok(()) => "Проверка отправлена. Результат появится в журнале.".to_owned(),
+                        Err(error) => error.to_string(),
+                    };
+                    let _ = tx.send(Event::Notice(message));
+                });
+            }
             "refresh" if !ui.get_busy() => {
                 let source = if ui.get_page() == 0 {
                     ui.get_catalog_source()
@@ -535,6 +569,47 @@ impl State {
                     let (count, errors) = engine.refresh_catalog_source(source).await;
                     let _ = tx.send(Event::Catalog(count, errors));
                 });
+            }
+            "choose-profile-avatar" => {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Изображения",
+                        &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"],
+                    )
+                    .pick_file()
+                else {
+                    return Ok(());
+                };
+                ensure!(
+                    std::fs::metadata(&path)?.len() <= 16 * 1024 * 1024,
+                    "Изображение больше 16 МиБ"
+                );
+                let mut reader = image::ImageReader::open(&path)?.with_guessed_format()?;
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(4096);
+                limits.max_image_height = Some(4096);
+                limits.max_alloc = Some(64 * 1024 * 1024);
+                reader.limits(limits);
+                let mut picture = reader.decode()?;
+                let side = picture.width().min(picture.height());
+                ensure!(side > 0, "Пустое изображение");
+                let cropped = picture.crop(
+                    (picture.width() - side) / 2,
+                    (picture.height() - side) / 2,
+                    side,
+                    side,
+                );
+                let avatar = cropped.resize_exact(96, 96, image::imageops::FilterType::Lanczos3);
+                let mut encoded = std::io::Cursor::new(Vec::new());
+                avatar.write_to(&mut encoded, image::ImageFormat::Png)?;
+                engine.update_profile_avatar(Some(encoded.into_inner()))?;
+                ui.set_profile_avatar(slint::Image::load_from_path(&engine.profile_avatar_path())?);
+                ui.set_notice("Аватар сохранён".into());
+            }
+            "clear-profile-avatar" => {
+                engine.update_profile_avatar(None)?;
+                ui.set_profile_avatar(slint::Image::default());
+                ui.set_notice("Аватар удалён".into());
             }
             "save-favorite" => {
                 let key = ui.get_favorite_key().to_string();
@@ -624,10 +699,15 @@ impl State {
             "layout" => {
                 let mut c = engine.config();
                 c.compact_ui = ui.get_compact();
+                c.log_public_chats = ui.get_log_public_chats();
+                c.log_private_chats = ui.get_log_private_chats();
                 c.show_hub_images = ui.get_show_hub_images();
                 c.auto_user_avatars = ui.get_auto_user_avatars();
                 c.dark_theme = ui.get_dark();
                 c.show_transfer_dock = ui.get_dock();
+                c.transfer_dock_height = ui.get_dock_height().round() as u32;
+                c.transfer_dock_eta = ui.get_dock_eta();
+                c.transfer_dock_size = ui.get_dock_size();
                 engine.save_config(c)?;
             }
             "save" => {
@@ -717,29 +797,15 @@ impl State {
                 ui.set_folder(format!("/{}", self.path.join("/")).into());
             }
             "batch" => {
-                let dir = self.current_dir(ui).context("Откройте файллист")?;
-                let count = dir
-                    .files
-                    .iter()
-                    .filter(|f| {
-                        engine
-                            .queue_filelist_entry(
-                                &ui.get_list_name(),
-                                &f.tth,
-                                &f.name,
-                                f.size,
-                                None,
-                            )
-                            .is_ok()
-                    })
-                    .count();
-                ui.set_notice(
-                    format!(
-                        "В очереди: {count}  ·  Пропущено: {}",
-                        dir.files.len() - count
-                    )
-                    .into(),
-                );
+                let directory = self.current_dir(ui).context("Откройте файллист")?.clone();
+                let list = ui.get_list_name().to_string();
+                ui.set_notice("Добавляю папку в очередь…".into());
+                tokio::task::spawn_blocking(move || {
+                    let (queued, skipped) = engine.queue_filelist_tree(&list, &directory);
+                    let _ = tx.send(Event::Notice(format!(
+                        "В очереди {queued} · Пропущено {skipped}"
+                    )));
+                });
             }
             _ => {}
         }
@@ -780,6 +846,11 @@ impl State {
             }
             "remove" => {
                 engine.remove_queue_item(key)?;
+            }
+            "pause-queue" => {
+                engine
+                    .storage()
+                    .set_queue_priority(key, if row.tone <= 0 { 3 } else { 0 })?;
             }
             "priority" => {
                 engine.storage().set_queue_priority(
@@ -872,6 +943,9 @@ fn report(ui: &MainWindow, result: Result<()>) {
 
 pub fn run(engine: DcEngineHandle) -> Result<()> {
     let ui = MainWindow::new()?;
+    if let Ok(avatar) = slint::Image::load_from_path(&engine.profile_avatar_path()) {
+        ui.set_profile_avatar(avatar);
+    }
     let snapshot = engine.snapshot();
     settings::load(&ui, &snapshot.config);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -891,6 +965,8 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
         attempted_avatars: Default::default(),
         image_pending: false,
         manual_peer_jobs: 0,
+        pinned_pm: Default::default(),
+        closed_pm: HashMap::new(),
         avatar_job: None,
         drafts: HashMap::new(),
         files: HashMap::new(),

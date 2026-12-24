@@ -62,6 +62,11 @@ async fn public_login() {
             hub.nmdc_tls,
             !hub.image_url.is_empty()
         );
+        if !hub.connected {
+            for event in hub.diagnostics.iter().rev().take(6).rev() {
+                println!("{} | диагностика: {event}", hub.url);
+            }
+        }
         for msg in hub
             .messages
             .iter()
@@ -84,11 +89,30 @@ async fn public_login() {
             Err(error) => println!("{} | hub image: {error}", hub.url),
         }
     }
-    if std::env::var_os("FROSTDC_LIVE_FILELISTS").is_some() {
+    let check_filelists = std::env::var_os("FROSTDC_LIVE_FILELISTS").is_some();
+    let check_downloads = std::env::var_os("FROSTDC_LIVE_DOWNLOADS").is_some();
+    if check_filelists || check_downloads {
+        for hub in snapshot.hubs.iter().filter(|hub| hub.connected) {
+            handle
+                .search_on_hub(
+                    dc_core::SearchQuery {
+                        text: "ubuntu".into(),
+                        ..Default::default()
+                    },
+                    Some(&hub.url),
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+    let results = handle.snapshot().search_results;
+    let mut missing = Vec::new();
+    if check_filelists {
         let probes = snapshot
             .hubs
             .iter()
-            .filter_map(|hub| {
+            .filter(|hub| hub.connected)
+            .map(|hub| {
                 let mut candidates: Vec<_> = hub
                     .users
                     .iter()
@@ -103,20 +127,17 @@ async fn public_login() {
                         std::cmp::Reverse(u.share_bytes),
                     )
                 });
-                let candidates = candidates
-                    .into_iter()
-                    .take(3)
-                    .map(|u| u.nick.clone())
+                let mut seen = std::collections::HashSet::new();
+                let candidates = results
+                    .iter()
+                    .filter(|result| result.hub_url == hub.url && result.free_slots > 0)
+                    .map(|result| result.nick.clone())
+                    .chain(candidates.into_iter().map(|user| user.nick.clone()))
+                    .filter(|nick| seen.insert(nick.clone()))
+                    .take(5)
                     .collect::<Vec<_>>();
-                if candidates.is_empty() {
-                    println!(
-                        "{} | нет подходящих участников для проверки передачи",
-                        hub.url
-                    );
-                    return None;
-                }
                 let (handle, url) = (handle.clone(), hub.url.clone());
-                Some(tokio::spawn(async move {
+                tokio::spawn(async move {
                     for nick in candidates {
                         let outcome = tokio::time::timeout(
                             Duration::from_secs(12),
@@ -126,33 +147,24 @@ async fn public_login() {
                         match outcome {
                             Ok(Ok(_)) => {
                                 println!("{url} | файллист получен");
-                                break;
+                                return (url, true);
                             }
                             Ok(Err(error)) => println!("{url} | файллист: {error}"),
                             Err(_) => println!("{url} | участник не ответил за 12 секунд"),
                         }
                     }
-                }))
+                    (url, false)
+                })
             })
             .collect::<Vec<_>>();
         for probe in probes {
-            probe.await.unwrap();
+            let (url, passed) = probe.await.unwrap();
+            if !passed {
+                missing.push(format!("{url} · файллист"));
+            }
         }
     }
-    if std::env::var_os("FROSTDC_LIVE_DOWNLOADS").is_some() {
-        for hub in snapshot.hubs.iter().filter(|hub| hub.connected) {
-            handle
-                .search_on_hub(
-                    dc_core::SearchQuery {
-                        text: "ubuntu".into(),
-                        ..Default::default()
-                    },
-                    Some(&hub.url),
-                )
-                .await;
-        }
-        tokio::time::sleep(Duration::from_secs(8)).await;
-        let results = handle.snapshot().search_results;
+    if check_downloads {
         for hub in snapshot.hubs.iter().filter(|hub| hub.connected) {
             let mut candidates: Vec<_> = results
                 .iter()
@@ -170,6 +182,7 @@ async fn public_login() {
                 .collect();
             candidates.sort_by_key(|result| (result.free_slots == 0, result.size));
             let mut attempted = std::collections::HashSet::new();
+            let mut downloaded = false;
             for candidate in candidates {
                 let hash = candidate.tth.as_deref().unwrap();
                 if !attempted.insert(hash) {
@@ -195,6 +208,7 @@ async fn public_login() {
                 .is_ok();
                 if completed {
                     println!("{} | очередь: файл получен, TTH проверен", hub.url);
+                    downloaded = true;
                     break;
                 }
                 let _ = handle.remove_queue_item(hash);
@@ -206,6 +220,21 @@ async fn public_login() {
                     break;
                 }
             }
+            if !downloaded {
+                missing.push(format!("{} · очередь", hub.url));
+                if !attempted.is_empty() {
+                    if let Some(current) = handle
+                        .snapshot()
+                        .hubs
+                        .into_iter()
+                        .find(|h| h.url == hub.url)
+                    {
+                        for event in current.diagnostics.iter().rev().take(8).rev() {
+                            println!("{} | диагностика очереди: {event}", hub.url);
+                        }
+                    }
+                }
+            }
             if attempted.is_empty() {
                 println!(
                     "{} | очередь: не найден небольшой контрольный файл Ubuntu",
@@ -215,6 +244,12 @@ async fn public_login() {
         }
     }
     handle.shutdown().await;
+    if !missing.is_empty() {
+        println!("Передачи без подтверждения: {missing:?}");
+        if std::env::var_os("FROSTDC_LIVE_REQUIRE_TRANSFERS").is_some() {
+            panic!("Не все передачи подтверждены: {missing:?}");
+        }
+    }
     assert!(snapshot
         .hubs
         .iter()

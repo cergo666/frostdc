@@ -14,7 +14,8 @@ pub use config::{
     DEFAULT_HUBLIST_SERVERS,
 };
 pub use db::{
-    FinishedTransfer, HashedFileRecord, QueueItemRecord, QueueSourceRecord, ShareRoot, Storage,
+    ChatHistoryRecord, FinishedTransfer, HashedFileRecord, QueueItemRecord, QueueSourceRecord,
+    ShareRoot, Storage,
 };
 pub use filelist::{DirectoryNode, FileEntry, FileListFormat};
 pub use hasher::{HashProgress, ShareIndexer, TempShareEntry};

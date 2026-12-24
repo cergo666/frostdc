@@ -49,6 +49,9 @@ pub enum HubCommand {
         answers: Vec<String>,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    CheckPorts {
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     Disconnect,
 }
 
@@ -56,6 +59,7 @@ pub enum HubCommand {
 pub struct HubConfig {
     pub url: String,
     pub transfers: TransferManager,
+    pub(crate) udp_search: Option<crate::nmdc_search::NmdcUdpSearch>,
     pub failover_urls: Vec<String>,
     pub nick: String,
     pub password: String,
@@ -103,16 +107,26 @@ async fn run_hub_loop(
     on_dht_peer: Arc<dyn Fn(Cid, String, u16) + Send + Sync>,
     mut rx: mpsc::Receiver<HubCommand>,
 ) {
-    let mut urls = vec![cfg.url.clone()];
-    for f in &cfg.failover_urls {
-        if !f.is_empty() && !urls.contains(f) {
-            urls.push(f.clone());
+    let mut configured = vec![cfg.url.clone()];
+    for url in &cfg.failover_urls {
+        if !url.is_empty() && !configured.contains(url) {
+            configured.push(url.clone());
         }
     }
+    let mut announced = Vec::<String>::new();
+    let mut redirected_to = None;
+    let mut redirects = std::collections::HashSet::new();
     let mut url_idx = 0usize;
 
     loop {
-        let current_url_str = urls[url_idx % urls.len()].clone();
+        let current_url_str = redirected_to.take().unwrap_or_else(|| {
+            configured
+                .iter()
+                .chain(announced.iter())
+                .nth(url_idx % (configured.len() + announced.len()))
+                .unwrap()
+                .clone()
+        });
         let Ok(hub_url) = HubUrl::parse(&current_url_str) else {
             let _ = events.send(EngineEvent::HubStatus {
                 hub_url: cfg.url.clone(),
@@ -174,6 +188,8 @@ async fn run_hub_loop(
         };
 
         let local_addr = tcp.local_addr().ok();
+        let remote_addr = tcp.peer_addr().ok();
+        let mut routing = NmdcRouting::default();
         let should_stop = if hub_url.protocol.is_tls() {
             let connector = match tls.connector(hub_url.keyprint.clone()) {
                 Ok(c) => c,
@@ -201,8 +217,17 @@ async fn run_hub_loop(
                         .await
                     } else {
                         run_nmdc_session(
-                            tls_stream, local_addr, &cfg, &hub_url, &geoip, &storage, &indexer,
-                            &events, &mut rx,
+                            tls_stream,
+                            local_addr,
+                            remote_addr,
+                            &cfg,
+                            &hub_url,
+                            &geoip,
+                            &storage,
+                            &indexer,
+                            &mut routing,
+                            &events,
+                            &mut rx,
                         )
                         .await
                     }
@@ -224,22 +249,53 @@ async fn run_hub_loop(
             run_adc_session(tcp, &cfg, &geoip, &storage, &events, &on_dht_peer, &mut rx).await
         } else {
             run_nmdc_session(
-                tcp, local_addr, &cfg, &hub_url, &geoip, &storage, &indexer, &events, &mut rx,
+                tcp,
+                local_addr,
+                remote_addr,
+                &cfg,
+                &hub_url,
+                &geoip,
+                &storage,
+                &indexer,
+                &mut routing,
+                &events,
+                &mut rx,
             )
             .await
         };
 
+        if let Some(alternates) = routing.alternates.take() {
+            announced = alternates
+                .into_iter()
+                .filter(|url| !configured.contains(url))
+                .collect();
+        }
+        if let Some(next) = routing.redirect.take() {
+            if redirects.len() < 5
+                && next != current_url_str
+                && redirects.insert(current_url_str.clone())
+                && !redirects.contains(&next)
+            {
+                redirected_to = Some(next);
+                continue;
+            }
+            routing.reason = Some("Хаб зациклил перенаправление NMDC".into());
+        }
+        redirects.clear();
+
         if should_stop {
             let _ = events.send(EngineEvent::HubStatus {
                 hub_url: cfg.url.clone(),
-                status: "Disconnected".into(),
+                status: routing.reason.unwrap_or_else(|| "Disconnected".into()),
                 connected: false,
             });
             break;
         }
         let _ = events.send(EngineEvent::HubStatus {
             hub_url: cfg.url.clone(),
-            status: "Connection closed by hub".into(),
+            status: routing
+                .reason
+                .unwrap_or_else(|| "Connection closed by hub".into()),
             connected: false,
         });
         url_idx += 1;
@@ -379,6 +435,19 @@ fn report_hub_command(
     });
 }
 
+#[derive(Default)]
+struct NmdcRouting {
+    redirect: Option<String>,
+    alternates: Option<Vec<String>>,
+    reason: Option<String>,
+}
+
+fn nmdc_redirect(from: &HubUrl, address: &str) -> Option<String> {
+    let candidate = HubUrl::parse(address.trim()).ok()?;
+    (!candidate.protocol.is_adc() && (!from.protocol.is_tls() || candidate.protocol.is_tls()))
+        .then(|| candidate.normalized())
+}
+
 struct NatRound {
     nick: String,
     response: bool,
@@ -406,6 +475,7 @@ struct NmdcSearchRules {
     max_bytes: usize,
     min_share: u64,
     interval: i32,
+    active_interval: i32,
     burst: usize,
     sent: std::collections::VecDeque<Instant>,
 }
@@ -425,6 +495,7 @@ impl NmdcSearchRules {
                 "Min" => rules.min_chars = value.parse().unwrap_or_default(),
                 "Max" => rules.max_bytes = value.parse().unwrap_or_default(),
                 "Share" => rules.min_share = value.parse().unwrap_or_default(),
+                "Int" => rules.active_interval = value.parse().unwrap_or_default(),
                 "IntPas" => rules.interval = value.parse().unwrap_or_default(),
                 "Num" => rules.burst = value.parse::<usize>().unwrap_or(1).clamp(1, 1000),
                 _ => {}
@@ -433,9 +504,20 @@ impl NmdcSearchRules {
         rules
     }
 
-    fn allow(&mut self, chars: usize, bytes: usize, share: u64) -> Result<(), &'static str> {
-        if self.interval < 0 {
-            return Err("Хаб отключил пассивный поиск");
+    fn allow(
+        &mut self,
+        chars: usize,
+        bytes: usize,
+        share: u64,
+        active: bool,
+    ) -> Result<(), &'static str> {
+        let interval = if active {
+            self.active_interval
+        } else {
+            self.interval
+        };
+        if interval < 0 {
+            return Err("Хаб запретил поиск в этом режиме");
         }
         if share < self.min_share {
             return Err("Хаб требует больший объём общих файлов для поиска");
@@ -446,8 +528,8 @@ impl NmdcSearchRules {
         if self.max_bytes != 0 && bytes > self.max_bytes {
             return Err("Команда поиска превышает ограничение хаба");
         }
-        if self.interval != 0 {
-            let window = Duration::from_secs(self.interval as u64);
+        if interval != 0 {
+            let window = Duration::from_secs(interval as u64);
             self.sent.retain(|instant| instant.elapsed() < window);
             if self.sent.len() >= self.burst {
                 return Err("Хаб ограничивает частоту поиска");
@@ -461,11 +543,13 @@ impl NmdcSearchRules {
 async fn run_nmdc_session<S>(
     mut stream: S,
     local_addr: Option<SocketAddr>,
+    remote_addr: Option<SocketAddr>,
     cfg: &HubConfig,
     connected_url: &HubUrl,
     geoip: &GeoIpService,
     storage: &Storage,
     indexer: &ShareIndexer,
+    routing: &mut NmdcRouting,
     events: &broadcast::Sender<EngineEvent>,
     rx: &mut mpsc::Receiver<HubCommand>,
 ) -> bool
@@ -478,17 +562,28 @@ where
     let mut bots = std::collections::HashSet::new();
     let mut read_buf = vec![0u8; 8192];
     let mut pending = Vec::<u8>::new();
+    let mut compression_pipe: Option<crate::nmdc_zlib::Pipe> = None;
+    let input_limit = cfg.max_line_bytes.max(1024 * 1024);
+
     let mut users: HashMap<String, OnlineUser> = HashMap::new();
     let mut sent_nick = false;
+    let mut identify_at = None;
+    let mut quicklist = false;
+    let mut authenticated = false;
+    let mut salted_login = false;
     let mut advertised_active = false;
     let mut search_rules = NmdcSearchRules::default();
 
     let mut commands = std::collections::BTreeMap::<String, String>::new();
     let mut avatar_supported = false;
+    let mut published_avatar: Option<String> = None;
     let mut tls_supported = false;
     let mut peer_tls = std::collections::HashSet::new();
     let mut nat_peers = std::collections::HashSet::new();
     let mut nat_ip6 = false;
+    let mut failover_supported = false;
+    let mut port_test_supported = false;
+    let mut last_port_test: Option<Instant> = None;
     let mut proved_v6 = None;
     let mut proof_started = false;
     let (proof_tx, mut proof_rx) = mpsc::channel(1);
@@ -501,6 +596,25 @@ where
         tokio::select! {
             Some(address) = proof_rx.recv() => { proved_v6 = Some(address); }
             _ = timeouts.tick() => {
+                if !sent_nick && identify_at.is_some_and(|deadline| deadline <= Instant::now()) {
+                    advertised_active = cfg.transfers.nmdc_endpoint(false).is_some() || cfg.transfers.nmdc_endpoint(true).is_some();
+                    let line = if quicklist {
+                        nmdc_myinfo(cfg, advertised_active, local_addr.is_some())
+                    } else {
+                        format!("$ValidateNick {}|", cfg.nick)
+                    };
+                    if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                    sent_nick = true;
+                }
+                if avatar_supported && sent_nick {
+                    let current = cfg.transfers.profile_avatar_hash();
+                    if current != published_avatar {
+                        let line = format!("$Avatar {}|", current.as_deref().unwrap_or(""));
+                        if stream.write_all(line.as_bytes()).await.is_err() { return false; }
+                        published_avatar = current;
+                    }
+                }
+
                 if round.as_ref().is_some_and(|round| round.start_at <= Instant::now()) {
                     if let Some(round) = round.take() {
                         let downloading = if round.response { None } else {
@@ -538,6 +652,27 @@ where
             Some(cmd) = rx.recv() => {
                 match cmd {
                     HubCommand::Disconnect => return true,
+                    HubCommand::CheckPorts { reply } => {
+                        let tcp = *cfg.transfers.tcp_port.read();
+                        let tls = *cfg.transfers.tls_port.read();
+                        let udp = cfg.udp_search.as_ref().map_or(0, |service| service.port());
+                        let error = if !authenticated || !port_test_supported {
+                            Some("Хаб не согласовал PortTest")
+                        } else if tcp == 0 || udp == 0 {
+                            Some("Проверке нужны настроенные входящие TCP и UDP")
+                        } else if last_port_test.is_some_and(|last|last.elapsed() < Duration::from_secs(60)) {
+                            Some("Хаб разрешает PortTest раз в минуту")
+                        } else { None };
+                        if let Some(error) = error {
+                            let _ = reply.send(Err(request_error(error)));
+                        } else {
+                            let line = format!("$PortTest {tcp} {} {udp}|", if tls == 0 { tcp } else { tls });
+                            if stream.write_all(line.as_bytes()).await.is_err() { return false; }
+                            last_port_test = Some(Instant::now());
+                            report_hub_command(events, &cfg.url, true, "$PortTest");
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
                     HubCommand::RunUserCommand { label, nick, answers, reply } => {
                         let line = commands.get(&label).zip(users.get(&nick))
                             .ok_or_else(|| CoreError::Hub("Команда или участник больше недоступны".into()))
@@ -619,23 +754,37 @@ where
                         if stream.write_all(&enc.encode(&line)).await.is_err() {
                             return false;
                         }
+                        let _ = events.send(EngineEvent::Chat(ChatMessage {
+                            hub_url: cfg.url.clone(), from: cfg.nick.clone(), to: Some(target), text: message,
+                            timestamp: Utc::now().timestamp(), is_pm: true, outgoing: true,
+                        }));
                     }
                     HubCommand::Search { text, tth, .. } => {
+                        let active = cfg.udp_search.as_ref().and_then(|udp| udp.endpoint()).zip(remote_addr)
+                            .filter(|_| cfg.transfers.nmdc_endpoint(false).is_some());
+                        let source = active.map(|(address, _)|address.to_string()).unwrap_or_else(|| format!("Hub:{}", cfg.nick));
+                        if active.is_some() && !advertised_active {
+                            if stream.write_all(&enc.encode(&nmdc_myinfo(cfg, true, local_addr.is_some()))).await.is_err() { return false; }
+                            advertised_active = true;
+                        }
                         let line = if let Some(ref h) = tth {
-                            format!("$Search Hub:{} F?T?0?9?TTH:{h}|", cfg.nick)
+                            format!("$Search {source} F?T?0?9?TTH:{h}|")
                         } else {
                             let q = dc_proto::escape_nmdc(&text).replace(' ', "$");
-                            format!("$Search Hub:{} F?F?0?1?{q}|", cfg.nick)
+                            format!("$Search {source} F?F?0?1?{q}|")
                         };
                         let bytes = enc.encode(&line);
                         let chars = tth.as_ref().map_or_else(|| text.trim().chars().count(), |hash| hash.len() + 4);
                         let share = storage.share_stats().map_or(cfg.share_bytes, |(_, bytes)| bytes);
-                        if let Err(reason) = search_rules.allow(chars, bytes.len().saturating_sub(1), share) {
+                        if let Err(reason) = search_rules.allow(chars, bytes.len().saturating_sub(1), share, active.is_some()) {
                             let _ = events.send(EngineEvent::Chat(ChatMessage {
                                 hub_url: cfg.url.clone(), from: "FrostDC".into(), to: None,
-                                text: reason.into(), timestamp: Utc::now().timestamp(), is_pm: false,
+                                text: reason.into(), timestamp: Utc::now().timestamp(), is_pm: false, outgoing: false,
                             }));
                             continue;
+                        }
+                        if let Some((_, remote)) = active {
+                            if let Some(udp) = &cfg.udp_search { udp.expect(&cfg.url, remote, &connected_url.host, &enc); }
                         }
                         if stream.write_all(&bytes).await.is_err() {
                             return false;
@@ -648,16 +797,47 @@ where
                     Ok(0) | Err(_) => return false,
                     Ok(n) => n,
                 };
-                pending.extend_from_slice(&read_buf[..n]);
-                if pending.len() > cfg.max_line_bytes.max(1024 * 1024) {
-                    warn!("NMDC hub exceeded max buffered bytes, disconnecting");
+                if let Some(pipe) = &mut compression_pipe {
+                    match pipe.decode(&read_buf[..n], &mut pending, input_limit) {
+                        Some(true) => compression_pipe = None,
+                        Some(false) => {}
+                        None => {
+                            routing.reason = Some("Некорректный сжатый поток NMDC".into());
+                            return false;
+                        }
+                    }
+                } else {
+                    pending.extend_from_slice(&read_buf[..n]);
+                }
+                if pending.len() > input_limit {
+                    routing.reason = Some("Хаб превысил лимит входящих данных NMDC".into());
                     return false;
                 }
+                let mut expanded_blocks = 0;
                 let mut changed = false;
                 while let Some(pos) = pending.iter().position(|&b| b == b'|') {
                     let frame: Vec<u8> = pending.drain(..=pos).collect();
                     let frame = &frame[..frame.len() - 1];
                     if frame.is_empty() {
+                        continue;
+                    }
+                    if frame == b"$ZOn" || frame.starts_with(b"$Z ") {
+                        expanded_blocks += 1;
+                        if expanded_blocks > 64 { return false; }
+                        if frame == b"$ZOn" {
+                            if compression_pipe.is_some() { return false; }
+                            let mut pipe = crate::nmdc_zlib::Pipe::new();
+                            let bytes = std::mem::take(&mut pending);
+                            match pipe.decode(&bytes, &mut pending, input_limit) {
+                                Some(true) => {}
+                                Some(false) => compression_pipe = Some(pipe),
+                                None => return false,
+                            }
+                        } else {
+                            let Some(mut expanded) = crate::nmdc_zlib::line(&frame[3..], input_limit - pending.len()) else { return false; };
+                            expanded.append(&mut pending);
+                            pending = expanded;
+                        }
                         continue;
                     }
                     if detecting && !frame.starts_with(b"$SR ") {
@@ -678,7 +858,7 @@ where
                     match NmdcCommand::parse_bytes(frame, &frame_encoding) {
                         NmdcCommand::Lock { lock, .. } => {
                             if is_extended_lock(&lock) {
-                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL SearchRule NATIP6|").await;
+                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL SearchRule NATIP6 FailOver NickRule ZPipe0 ZLine NoHello QuickList SaltPass PortTest|").await;
                             }
                             let key = lock_to_key(&lock);
                             let mut key_cmd = b"$Key ".to_vec();
@@ -686,15 +866,21 @@ where
                             key_cmd.push(b'|');
                             let _ = stream.write_all(&key_cmd).await;
                             if !sent_nick {
-                                let vn = format!("$ValidateNick {}|", cfg.nick);
-                                let _ = stream.write_all(&enc.encode(&vn)).await;
-                                sent_nick = true;
+                                let delay = if is_extended_lock(&lock) { 200 } else { 0 };
+                                identify_at = Some(Instant::now() + Duration::from_millis(delay));
                             }
                         }
                         NmdcCommand::Supports(features) => {
+                            salted_login |= features.iter().any(|feature| feature == "SaltPass");
+                            if !sent_nick {
+                                quicklist = features.iter().any(|feature| feature == "QuickList");
+                                if identify_at.is_some() { identify_at = Some(Instant::now()); }
+                            }
                             avatar_supported |= features.iter().any(|feature| feature == "Avatar");
                             tls_supported |= features.iter().any(|feature| feature == "TLS");
                             nat_ip6 |= features.iter().any(|feature| feature == "NATIP6");
+                            failover_supported |= features.iter().any(|feature| feature == "FailOver");
+                            port_test_supported |= features.iter().any(|feature| feature == "PortTest");
                             tls_supported |= nat_ip6;
                             let _ = events.send(EngineEvent::NmdcFeatures { hub_url: cfg.url.clone(), avatar: avatar_supported, tls: tls_supported });
                             if cfg.encoding.eq_ignore_ascii_case("auto") && features.iter().any(|f| f.eq_ignore_ascii_case("UTF8")) {
@@ -703,15 +889,43 @@ where
                             }
                         }
                         NmdcCommand::GetPass => {
+                            let is_original = HubUrl::parse(&cfg.url).ok().as_ref() == Some(connected_url);
+                            if cfg.password.is_empty() || !is_original {
+                                routing.reason = Some("Для входа нужен пароль из настроек этого хаба".into());
+                                return true;
+                            }
+                            if cfg.password.contains(['|', '\r', '\n', '\0']) {
+                                routing.reason = Some("Пароль содержит недопустимые символы NMDC".into());
+                                return true;
+                            }
                             let line = format!("$MyPass {}|", cfg.password);
-                            let _ = stream.write_all(&enc.encode(&line)).await;
+                            if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                        }
+                        NmdcCommand::BadPass | NmdcCommand::ValidateDenied => {
+                            routing.reason = Some("Хаб отклонил ник или пароль".into());
+                            return true;
+                        }
+                        NmdcCommand::HubIsFull => {
+                            routing.reason = Some("Хаб NMDC переполнен".into());
+                            return false;
+                        }
+                        NmdcCommand::ForceMove(address) => {
+                            routing.redirect = nmdc_redirect(connected_url, &address);
+                            if routing.redirect.is_none() {
+                                routing.reason = Some("Хаб предложил неподдерживаемый адрес перенаправления".into());
+                                return true;
+                            }
+                            return false;
                         }
                         NmdcCommand::Hello(nick) => {
-                            if nick == cfg.nick {
+                            if nick == cfg.nick && !authenticated {
+                                authenticated = true;
                                 let _ = stream.write_all(b"$Version 1,0091|").await;
                                 advertised_active = cfg.transfers.nmdc_endpoint(false).is_some() || cfg.transfers.nmdc_endpoint(true).is_some();
-                                let myinfo = format!("{}$GetNickList|", nmdc_myinfo(cfg, advertised_active, local_addr.is_some()));
-                                if stream.write_all(&enc.encode(&myinfo)).await.is_err() { return false; }
+                                if !quicklist {
+                                    let myinfo = format!("{}$GetNickList|", nmdc_myinfo(cfg, advertised_active, local_addr.is_some()));
+                                    if stream.write_all(&enc.encode(&myinfo)).await.is_err() { return false; }
+                                }
                                 let _ = events.send(EngineEvent::HubStatus {
                                     hub_url: cfg.url.clone(),
                                     status: "Connected (NMDC)".into(),
@@ -870,6 +1084,77 @@ where
                                 publish_commands(events, &cfg.url, &commands);
                             }
                         }
+                        NmdcCommand::Raw(line) if port_test_supported && line.starts_with("$PortTest ")
+                            && last_port_test.is_some_and(|last| last.elapsed() < Duration::from_secs(30)) =>
+                        {
+                            let mut parts = line.trim_start_matches("$PortTest ").split_ascii_whitespace();
+                            let first = parts.next().unwrap_or("");
+                            let second = parts.next().unwrap_or("");
+                            let message = if first == "busy" {
+                                Some("PortTest · Хаб занят".to_owned())
+                            } else if first == "ip" && second.parse::<IpAddr>().is_ok() {
+                                Some(format!("PortTest · Внешний IP {second}"))
+                            } else if let Ok(port) = first.parse::<u16>() {
+                                match second {
+                                    "ok" => Some(format!("PortTest · TCP {port} доступен")),
+                                    "fail" => Some(format!("PortTest · TCP {port} недоступен")),
+                                    "udp" => {
+                                        if let (Some(udp), Some(remote), Some(token)) = (&cfg.udp_search, remote_addr, parts.next()) {
+                                            if port == udp.port() {
+                                                udp.expect_port_probe(remote.ip(), &cfg.url, token);
+                                            }
+                                        }
+                                        None
+                                    }
+                                    _ => None,
+                                }
+                            } else { None };
+                            if let Some(message) = message {
+                                let _ = events.send(EngineEvent::HubDiagnostic { hub_url: cfg.url.clone(), message });
+                            }
+                        }
+                        NmdcCommand::Raw(line) if salted_login && line.starts_with("$GetPass ") => {
+                            let salt = line.trim_start_matches("$GetPass ").trim();
+                            let is_original = HubUrl::parse(&cfg.url).ok().as_ref() == Some(connected_url);
+                            if cfg.password.is_empty() || !is_original {
+                                routing.reason = Some("Для входа нужен пароль из настроек этого хаба".into());
+                                return true;
+                            }
+                            let Some(salt) = (salt.len() <= 1024).then(|| decode_base32(salt).ok()).flatten().filter(|salt| !salt.is_empty()) else {
+                                routing.reason = Some("Хаб прислал некорректный SaltPass".into());
+                                return true;
+                            };
+                            let mut password = enc.encode(&cfg.password);
+                            password.extend_from_slice(&salt);
+                            let response = dc_proto::encode_base32(&dc_proto::tiger_digest(&password));
+                            let line = format!("$MyPass {response}|");
+                            if stream.write_all(line.as_bytes()).await.is_err() { return false; }
+                        }
+                        NmdcCommand::Raw(line) if line == "$OpList" && quicklist && sent_nick && !authenticated => {
+                            authenticated = true;
+                            let _ = events.send(EngineEvent::HubStatus {
+                                hub_url: cfg.url.clone(), status: "Connected (NMDC)".into(), connected: true,
+                            });
+                        }
+                        NmdcCommand::Raw(line) if failover_supported && (line == "$FailOver" || line.starts_with("$FailOver ")) => {
+                            let mut unique = std::collections::HashSet::new();
+                            routing.alternates = Some(line.strip_prefix("$FailOver ").unwrap_or("")
+                                .split(',').filter_map(|address| nmdc_redirect(connected_url, address))
+                                .filter(|url| unique.insert(url.clone())).take(8).collect());
+                        }
+                        NmdcCommand::Raw(line) if line.starts_with("$NickRule ") => {
+                            let rules = dc_proto::unescape_nmdc(line.trim_start_matches("$NickRule "));
+                            let text: String = rules.chars().take(240).collect();
+                            let _ = events.send(EngineEvent::HubDiagnostic {
+                                hub_url: cfg.url.clone(), message: format!("Требования к нику · {text}"),
+                            });
+                        }
+                        NmdcCommand::Raw(line) if line.starts_with("$BadNick ") => {
+                            let rule = dc_proto::unescape_nmdc(line.trim_start_matches("$BadNick "));
+                            let text: String = rule.chars().take(240).collect();
+                            routing.reason = Some(format!("Ник отклонён хабом · {text}"));
+                            return true;
+                        }
                         NmdcCommand::Raw(line) if line == "$GetHubURL" => {
                             let mut address = connected_url.clone();
                             address.keyprint = None;
@@ -879,8 +1164,7 @@ where
                         NmdcCommand::Raw(line) if line == "$SearchRule" || line.starts_with("$SearchRule ") => {
                             search_rules = NmdcSearchRules::parse(line.strip_prefix("$SearchRule ").unwrap_or(""));
                         }
-                        NmdcCommand::Raw(line) if line.starts_with("$HubTopic ") => {
-                            let topic = dc_proto::unescape_nmdc(line.trim_start_matches("$HubTopic "));
+                        NmdcCommand::HubTopic(topic) => {
                             let _ = events.send(EngineEvent::HubTopic { hub_url: cfg.url.clone(), topic });
                         }
                         NmdcCommand::Raw(line) if line.starts_with("$SetIcon ") || line.starts_with("$SetLogo ") => {
@@ -916,7 +1200,7 @@ where
                                 to: None,
                                 text: message,
                                 timestamp: Utc::now().timestamp(),
-                                is_pm: false,
+                                is_pm: false, outgoing: false,
                             }));
                         }
                         NmdcCommand::PrivateMessage { from, to, message } => {
@@ -926,10 +1210,16 @@ where
                                 to: Some(to),
                                 text: message,
                                 timestamp: Utc::now().timestamp(),
-                                is_pm: true,
+                                is_pm: true, outgoing: false,
                             }));
                         }
                         NmdcCommand::OpList(names) => {
+                            if quicklist && sent_nick && !authenticated {
+                                authenticated = true;
+                                let _ = events.send(EngineEvent::HubStatus {
+                                    hub_url: cfg.url.clone(), status: "Connected (NMDC)".into(), connected: true,
+                                });
+                            }
                             operators = names.into_iter().collect();
                             for user in users.values_mut() {
                                 user.is_op = operators.contains(&user.nick);
@@ -956,6 +1246,12 @@ where
                             changed = true;
                         }
                         NmdcCommand::MyInfo(info) => {
+                            if quicklist && sent_nick && info.nick == cfg.nick && !authenticated {
+                                authenticated = true;
+                                let _ = events.send(EngineEvent::HubStatus {
+                                    hub_url: cfg.url.clone(), status: "Connected (NMDC)".into(), connected: true,
+                                });
+                            }
                             if info.flag & 0x20 != 0 { nat_peers.insert(info.nick.clone()); } else { nat_peers.remove(&info.nick); }
                             if info.flag & 0x10 != 0 { peer_tls.insert(info.nick.clone()); }
                             else { peer_tls.remove(&info.nick); }
@@ -1009,12 +1305,12 @@ where
                                 let mut sr = format!(
                                     "$SR {} {}\x05{} {}/{}\x05TTH:{} ({})|",
                                     cfg.nick,
-                                    name,
+                                    dc_proto::escape_nmdc(&name),
                                     rec.size,
                                     cfg.slots,
                                     cfg.slots,
                                     rec.tth,
-                                    cfg.url
+                                    remote_addr.map(|addr|addr.to_string()).unwrap_or_else(|| connected_url.socket_addr_str())
                                 );
                                 if let Some(target_nick) = source.strip_prefix("Hub:") {
                                     sr.pop();
@@ -1032,34 +1328,10 @@ where
                                 }
                             }
                         }
-                        NmdcCommand::SearchResult {
-                            nick,
-                            path,
-                            size,
-                            is_dir,
-                            free_slots,
-                            total_slots,
-                            tth,
-                            ..
-                        } => {
-                            let file_name = path
-                                .rsplit(['\\', '/'])
-                                .next()
-                                .unwrap_or(&path)
-                                .to_string();
-                            let _ = events.send(EngineEvent::SearchResult(SearchResultItem {
-                                nick,
-                                cid: String::new(),
-                                hub_url: cfg.url.clone(),
-                                file_path: path,
-                                file_name,
-                                size,
-                                is_dir,
-                                tth,
-                                free_slots,
-                                total_slots,
-                                source_kind: "Hub".into(),
-                            }));
+                        result @ NmdcCommand::SearchResult { .. } => {
+                            if let Some(result) = crate::nmdc_search::parse_result(result, &cfg.url) {
+                                let _ = events.send(EngineEvent::SearchResult(result));
+                            }
                         }
                         _ => {}
                     }
@@ -1110,6 +1382,9 @@ where
             Some(cmd) = rx.recv() => {
                 match cmd {
                     HubCommand::Disconnect => return true,
+                    HubCommand::CheckPorts { reply } => {
+                        let _ = reply.send(Err(request_error("Эта проверка портов доступна для NMDC")));
+                    }
                     HubCommand::RunUserCommand { label, nick, answers, reply } => {
                         let line = commands.get(&label).zip(my_sid.as_ref()).zip(users.values().find(|u| u.nick == nick))
                             .ok_or_else(|| CoreError::Hub("Команда или участник больше недоступны".into()))
@@ -1168,11 +1443,15 @@ where
                                 let mut msg = AdcMessage::new(AdcType::Direct, AdcCommand::Msg)
                                     .with_from(sid)
                                     .with_to(&target_sid);
-                                msg.add_param(message);
+                                msg.add_param(&message);
                                 msg.add_named("PM", sid);
                                 if stream.write_all(msg.to_wire().as_bytes()).await.is_err() {
                                     return false;
                                 }
+                                let _ = events.send(EngineEvent::Chat(ChatMessage {
+                                    hub_url: cfg.url.clone(), from: cfg.nick.clone(), to: Some(target), text: message,
+                                    timestamp: Utc::now().timestamp(), is_pm: true, outgoing: true,
+                                }));
                             }
                         }
                     }
@@ -1351,7 +1630,7 @@ where
                                 to: None,
                                 text,
                                 timestamp: Utc::now().timestamp(),
-                                is_pm: false,
+                                is_pm: false, outgoing: false,
                             }));
                         }
                         (AdcType::Direct, AdcCommand::Msg) => {
@@ -1368,7 +1647,7 @@ where
                                 to: Some(cfg.nick.clone()),
                                 text,
                                 timestamp: Utc::now().timestamp(),
-                                is_pm: true,
+                                is_pm: true, outgoing: false,
                             }));
                         }
                         (AdcType::Broadcast, AdcCommand::Sch)
@@ -1561,14 +1840,14 @@ mod charset_tests {
     #[test]
     fn enforces_passive_search_rules_without_counting_rejected_queries() {
         let mut rules = NmdcSearchRules::parse("Min 4$$Max 60$$Share 10$$Num 2$$IntPas 20");
-        assert!(rules.allow(3, 40, 10).is_err());
-        assert!(rules.allow(4, 61, 10).is_err());
-        assert!(rules.allow(4, 40, 9).is_err());
-        assert!(rules.allow(4, 40, 10).is_ok());
-        assert!(rules.allow(4, 40, 10).is_ok());
-        assert!(rules.allow(4, 40, 10).is_err());
+        assert!(rules.allow(3, 40, 10, false).is_err());
+        assert!(rules.allow(4, 61, 10, false).is_err());
+        assert!(rules.allow(4, 40, 9, false).is_err());
+        assert!(rules.allow(4, 40, 10, false).is_ok());
+        assert!(rules.allow(4, 40, 10, false).is_ok());
+        assert!(rules.allow(4, 40, 10, false).is_err());
         assert!(NmdcSearchRules::parse("IntPas -1")
-            .allow(10, 40, 10)
+            .allow(10, 40, 10, false)
             .is_err());
     }
 

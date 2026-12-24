@@ -185,7 +185,22 @@ fn transfers(ui: &MainWindow, s: &EngineSnapshot, engine: &DcEngineHandle) -> Ve
                 title: name(&q.target_path),
                 detail: q.target_path.clone().into(),
                 first: format_bytes(q.size).into(),
-                second: "В очереди".into(),
+                second: if q.priority <= 0 {
+                    "Пауза".into()
+                } else if let Some(active) = s
+                    .transfers
+                    .iter()
+                    .find(|t| t.tth == q.tth && t.direction == "download")
+                {
+                    format!(
+                        "{} из {}",
+                        format_bytes(active.done_bytes),
+                        format_bytes(active.size)
+                    )
+                    .into()
+                } else {
+                    "В очереди".into()
+                },
                 third: match q.priority {
                     4.. => "Высокий",
                     3 => "Обычный",
@@ -303,6 +318,17 @@ pub fn member_key(user: &dc_core::OnlineUser) -> &str {
     }
 }
 
+fn private_peer(message: &dc_core::ChatMessage) -> Option<&str> {
+    if !message.is_pm {
+        return None;
+    }
+    if message.outgoing {
+        message.to.as_deref()
+    } else {
+        Some(message.from.as_str())
+    }
+}
+
 fn avatar(nick: &str) -> (SharedString, i32) {
     let name = nick.rsplit(']').next().unwrap_or(nick);
     let initial = name
@@ -364,12 +390,42 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
     ui.set_activity(model(
         s.transfers
             .iter()
-            .map(|t| Entry {
-                title: t.file_name.clone().into(),
-                first: t.peer_nick.clone().into(),
-                second: format!("{}/с", format_bytes(t.speed_bps)).into(),
-                progress: (t.done_bytes as f32 / t.size.max(1) as f32).min(1.),
-                ..Default::default()
+            .filter(|transfer| match ui.get_dock_filter() {
+                1 => transfer.direction == "download",
+                2 => transfer.direction == "upload",
+                _ => true,
+            })
+            .map(|t| {
+                let remaining = t.size.saturating_sub(t.done_bytes);
+                let eta = if t.speed_bps == 0 {
+                    "—".to_owned()
+                } else {
+                    let seconds = remaining.div_ceil(t.speed_bps);
+                    format!(
+                        "{:02}:{:02}:{:02}",
+                        seconds / 3600,
+                        seconds / 60 % 60,
+                        seconds % 60
+                    )
+                };
+                Entry {
+                    title: std::path::Path::new(&t.file_name)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(&t.file_name)
+                        .into(),
+                    first: t.peer_nick.clone().into(),
+                    second: format!("{}/с", format_bytes(t.speed_bps)).into(),
+                    third: format_bytes(t.size).into(),
+                    detail: eta.into(),
+                    mark: if t.direction == "upload" {
+                        "↑".into()
+                    } else {
+                        "↓".into()
+                    },
+                    progress: (t.done_bytes as f32 / t.size.max(1) as f32).min(1.),
+                    ..Default::default()
+                }
             })
             .collect(),
     ));
@@ -540,6 +596,38 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 }
                 ui.set_users(model(users));
             }
+            let recipient = ui.get_recipient();
+            let mut tabs: std::collections::BTreeSet<_> = state
+                .pinned_pm
+                .iter()
+                .filter(|(hub, _)| hub == &h.url)
+                .map(|(_, nick)| nick.as_str())
+                .collect();
+            for message in &h.messages {
+                if let Some(peer) = private_peer(message).filter(|peer| !peer.is_empty()) {
+                    let key = (h.url.clone(), peer.to_owned());
+                    if state
+                        .closed_pm
+                        .get(&key)
+                        .is_none_or(|closed| message.timestamp > *closed)
+                        && !state.muted.contains(&key)
+                    {
+                        tabs.insert(peer);
+                    }
+                }
+            }
+            let tabs: Vec<_> = tabs
+                .into_iter()
+                .map(|peer| Entry {
+                    title: peer.into(),
+                    key: peer.into(),
+                    selected: recipient.as_str() == peer,
+                    ..Default::default()
+                })
+                .collect();
+            if !ui.get_private_tabs().iter().eq(tabs.iter().cloned()) {
+                ui.set_private_tabs(model(tabs));
+            }
             let query = ui.get_chat_filter().to_lowercase();
             let nick = s.nick.to_lowercase();
             let avatars: std::collections::HashMap<_, _> = h
@@ -556,6 +644,10 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 .messages
                 .iter()
                 .filter(|m| !state.muted.contains(&(h.url.clone(), m.from.clone())))
+                .filter(|m| match private_peer(m) {
+                    Some(peer) => recipient.as_str() == peer,
+                    None => recipient.is_empty(),
+                })
                 .filter(|m| {
                     query.is_empty()
                         || m.text.to_lowercase().contains(&query)

@@ -36,6 +36,7 @@ trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_FILELIST_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferCompression {
@@ -157,6 +158,11 @@ impl Drop for NmdcUploadConnection<'_> {
     }
 }
 
+struct ProfileAvatar {
+    hash: String,
+    bytes: Arc<[u8]>,
+}
+
 struct NmdcIncoming {
     ip: Option<std::net::IpAddr>,
     tls: bool,
@@ -165,6 +171,7 @@ struct NmdcIncoming {
 
 #[derive(Clone)]
 pub struct TransferManager {
+    profile_avatar: Arc<RwLock<Option<ProfileAvatar>>>,
     nmdc_incoming: Arc<parking_lot::Mutex<Option<NmdcIncoming>>>,
     nmdc_endpoints: Arc<RwLock<(Option<SocketAddr>, Option<SocketAddr>)>>,
     upload_slots: Arc<parking_lot::Mutex<UploadSlots>>,
@@ -202,6 +209,7 @@ pub struct TransferConfig {
 impl TransferManager {
     pub fn new(cfg: TransferConfig) -> Self {
         Self {
+            profile_avatar: Default::default(),
             nmdc_incoming: Default::default(),
             nmdc_endpoints: Default::default(),
             upload_slots: Arc::new(parking_lot::Mutex::new(UploadSlots {
@@ -223,6 +231,20 @@ impl TransferManager {
             tcp_port: Arc::new(RwLock::new(cfg.tcp_port)),
             tls_port: Arc::new(RwLock::new(cfg.tls_port)),
         }
+    }
+
+    pub(crate) fn set_profile_avatar(&self, bytes: Option<Vec<u8>>) {
+        *self.profile_avatar.write() = bytes.map(|bytes| ProfileAvatar {
+            hash: dc_proto::merkle::compute_subtree_root(&bytes).to_base32(),
+            bytes: bytes.into(),
+        });
+    }
+
+    pub(crate) fn profile_avatar_hash(&self) -> Option<String> {
+        self.profile_avatar
+            .read()
+            .as_ref()
+            .map(|avatar| avatar.hash.clone())
     }
 
     pub(crate) fn set_nmdc_endpoints(&self, tcp: Option<SocketAddr>, tls: Option<SocketAddr>) {
@@ -581,6 +603,7 @@ impl TransferManager {
         tls: bool,
     ) -> Result<(), CoreError> {
         let identity = format!("nmdc:{peer_nick}:{}", peer_addr.ip());
+        let mut legacy_list = None;
         loop {
             let Ok(Ok(line)) = tokio::time::timeout(
                 Duration::from_secs(45),
@@ -635,6 +658,35 @@ impl TransferManager {
                         .await?
                     {
                         return Ok(());
+                    }
+                }
+                NmdcCommand::Raw(command) if command == "$GetListLen" => {
+                    let data = build_own_filelist(&self.storage)?
+                        .encode(&self.my_cid.to_base32(), FileListFormat::Bz2)?;
+                    stream
+                        .write_all(format!("$ListLen {}|", data.len()).as_bytes())
+                        .await?;
+                }
+                NmdcCommand::Raw(command) if command.starts_with("$Get ") => {
+                    legacy_list = None;
+                    if let Some((name, offset)) = command[5..].rsplit_once('$') {
+                        if name == "files.xml.bz2" && matches!(offset, "0" | "1") {
+                            let data = build_own_filelist(&self.storage)?
+                                .encode(&self.my_cid.to_base32(), FileListFormat::Bz2)?;
+                            stream
+                                .write_all(format!("$FileLength {}|", data.len()).as_bytes())
+                                .await?;
+                            legacy_list = Some(data);
+                            continue;
+                        }
+                    }
+                    send_not_found(stream, true).await?;
+                }
+                NmdcCommand::Raw(command) if command == "$Send" => {
+                    if let Some(data) = legacy_list.take() {
+                        self.ul_limiter.consume(data.len()).await;
+                        stream.write_all(&data).await?;
+                        stream.flush().await?;
                     }
                 }
                 _ => {}
@@ -698,6 +750,35 @@ impl TransferManager {
             }
             "file" => {
                 let tth = ident.strip_prefix("TTH/").unwrap_or(ident);
+                let avatar = if is_nmdc && ident.starts_with("TTH/") {
+                    self.profile_avatar
+                        .read()
+                        .as_ref()
+                        .filter(|avatar| avatar.hash == tth)
+                        .map(|avatar| avatar.bytes.clone())
+                } else {
+                    None
+                };
+                if let Some(avatar) = avatar {
+                    let offset = usize::try_from(start)
+                        .ok()
+                        .filter(|offset| *offset <= avatar.len())
+                        .ok_or_else(|| {
+                            CoreError::Transfer("Некорректное смещение аватара".into())
+                        })?;
+                    let available = avatar.len() - offset;
+                    let len = if req_bytes < 0 {
+                        available
+                    } else {
+                        (req_bytes as u64).min(available as u64) as usize
+                    };
+                    let header = format!("$ADCSND file TTH/{tth} {start} {len}|");
+                    stream.write_all(header.as_bytes()).await?;
+                    self.ul_limiter.consume(len).await;
+                    stream.write_all(&avatar[offset..offset + len]).await?;
+                    stream.flush().await?;
+                    return Ok(true);
+                }
                 let Some((real_path, file_size)) = self.lookup_file_path(tth) else {
                     send_not_found(stream, is_nmdc).await?;
                     return Ok(true);
@@ -870,7 +951,7 @@ impl TransferManager {
                 CoreError::Transfer("Хаб передал адрес, но TCP-порт участника недоступен".into())
             })??;
         if tls {
-            let connector = self.tls.peer_connector(None)?;
+            let connector = self.tls.nmdc_peer_connector()?;
             let sni =
                 rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
             let mut stream =
@@ -910,7 +991,12 @@ impl TransferManager {
         let stream: Box<dyn PeerStream> = if tls {
             let name =
                 rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
-            Box::new(self.tls.peer_connector(None)?.connect(name, socket).await?)
+            Box::new(
+                self.tls
+                    .nmdc_peer_connector()?
+                    .connect(name, socket)
+                    .await?,
+            )
         } else {
             Box::new(socket)
         };
@@ -1018,7 +1104,7 @@ impl TransferManager {
                         let connector = if remote.is_ipv6() {
                             self.tls.nat_ip6_connector()?
                         } else {
-                            self.tls.peer_connector(None)?
+                            self.tls.nmdc_peer_connector()?
                         };
                         let name = rustls::pki_types::ServerName::try_from("localhost")
                             .expect("valid server name");
@@ -1066,13 +1152,14 @@ impl TransferManager {
         download: Option<&QueueItemRecord>,
     ) -> Result<Vec<u8>, CoreError> {
         use dc_proto::NmdcCommand::*;
-        tokio::time::timeout(Duration::from_secs(15), async {
+        let legacy_xml_list = tokio::time::timeout(Duration::from_secs(15), async {
         self.nmdc_greeting(stream, local_nick, enc, hub).await?;
         let frame = read_frame(stream, b'|', MAX_HEADER_BYTES).await?;
         if !matches!(NmdcCommand::parse_bytes(&frame, enc), MyNick(nick) if nick == peer) {
             return Err(CoreError::Transfer("Подключился другой участник".into()));
         }
         let (mut ready, mut direction, mut key) = (false, false, false);
+        let (mut xml_list, mut adc_get) = (false, false);
         for _ in 0..16 {
             let frame = read_frame(stream, b'|', MAX_HEADER_BYTES).await?;
             match NmdcCommand::parse_bytes(&frame, enc) {
@@ -1085,6 +1172,10 @@ impl TransferManager {
                 }
                 Direction { .. } if frame.starts_with(b"$Direction Upload ") => direction = true,
                 Key(_) => key = true,
+                Supports(features) => {
+                    xml_list |= features.iter().any(|name| name.eq_ignore_ascii_case("XmlBZList"));
+                    adc_get |= features.iter().any(|name| name.eq_ignore_ascii_case("ADCGet"));
+                }
                 Error(e) => return Err(CoreError::Transfer(e)),
                 _ => {}
             }
@@ -1097,16 +1188,30 @@ impl TransferManager {
                 "Участник не согласовал скачивание NMDC".into(),
             ));
         }
-            Ok::<_, CoreError>(())
+            Ok::<_, CoreError>(xml_list && !adc_get)
         }).await.map_err(|_| CoreError::Transfer("Участник не завершил рукопожатие NMDC".into()))??;
-        stream
-            .write_all(format!("$ADCGET file {identifier} 0 -1|").as_bytes())
-            .await?;
         if let Some(item) = download {
             self.receive_nmdc_file(stream, peer, identifier, hub, item)
                 .await?;
             return Ok(Vec::new());
         }
+        if legacy_xml_list && identifier == "files.xml.bz2" {
+            stream.write_all(b"$Get files.xml.bz2$1|").await?;
+            let frame = read_line_delimited(stream, b'|', MAX_HEADER_BYTES).await?;
+            let len = frame
+                .strip_prefix("$FileLength ")
+                .and_then(|len| len.parse::<usize>().ok())
+                .filter(|len| (1..=MAX_FILELIST_BYTES).contains(len))
+                .ok_or_else(|| CoreError::Transfer("Некорректная длина файла XML.BZ2".into()))?;
+            stream.write_all(b"$Send|").await?;
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes).await?;
+            self.dl_limiter.consume(len).await;
+            return Ok(bytes);
+        }
+        stream
+            .write_all(format!("$ADCGET file {identifier} 0 -1|").as_bytes())
+            .await?;
         self.receive_payload(stream, b'|', "$ADCSND", identifier)
             .await
     }
@@ -1157,7 +1262,7 @@ impl TransferManager {
             .await
     }
 
-    async fn receive_nmdc_file<S: AsyncRead + Unpin>(
+    async fn receive_nmdc_file<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: &mut S,
         peer: &str,
@@ -1165,6 +1270,29 @@ impl TransferManager {
         hub: &str,
         item: &QueueItemRecord,
     ) -> Result<(), CoreError> {
+        let target = Path::new(&item.target_path);
+        if target.exists() {
+            return Err(CoreError::Transfer("Целевой файл уже существует".into()));
+        }
+        let parent = target
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent).await?;
+        // Keep the staging file on the same filesystem as the final path.
+        let staged = parent.join(format!(".frostdc-{}.nmdc-part", item.tth));
+        let offset = match tokio::fs::symlink_metadata(&staged).await {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(CoreError::Transfer("Временный путь загрузки занят".into()));
+            }
+            Ok(meta) if item.size > 0 && meta.len() < item.size => meta.len(),
+            Ok(_) => 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        stream
+            .write_all(format!("$ADCGET file {identifier} {offset} -1|").as_bytes())
+            .await?;
         let header = tokio::time::timeout(
             Duration::from_secs(20),
             read_line_delimited(stream, b'|', MAX_HEADER_BYTES),
@@ -1175,15 +1303,16 @@ impl TransferManager {
         if fields.next() != Some("$ADCSND")
             || fields.next() != Some("file")
             || fields.next() != Some(identifier)
-            || fields.next() != Some("0")
+            || fields.next().and_then(|value| value.parse().ok()) != Some(offset)
         {
             return Err(CoreError::Transfer(
-                "Участник отклонил запрос файла NMDC".into(),
+                "Участник отклонил диапазон файла NMDC".into(),
             ));
         }
         let size = fields
             .next()
             .and_then(|value| value.parse::<u64>().ok())
+            .and_then(|remaining| offset.checked_add(remaining))
             .filter(|&size| {
                 size <= i64::MAX as u64
                     && (item.size == 0 || item.size == size)
@@ -1192,40 +1321,40 @@ impl TransferManager {
             .ok_or_else(|| {
                 CoreError::Transfer("Некорректный размер или формат ответа NMDC".into())
             })?;
-        let target = Path::new(&item.target_path);
-        if target.exists() {
-            return Err(CoreError::Transfer("Целевой файл уже существует".into()));
-        }
-        let parent = target
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        tokio::fs::create_dir_all(parent).await?;
-        let staged = parent.join(format!(
-            ".frostdc-{}.part",
-            dc_proto::Pid::generate().to_base32()
-        ));
         struct DownloadGuard<'a> {
-            staged: PathBuf,
             key: String,
             manager: &'a TransferManager,
         }
         impl Drop for DownloadGuard<'_> {
             fn drop(&mut self) {
                 self.manager.transfers.write().remove(&self.key);
-                let _ = std::fs::remove_file(&self.staged);
             }
         }
         let guard = DownloadGuard {
-            staged,
             key: format!("nmdc:{}", item.tth),
             manager: self,
         };
         let mut file = tokio::fs::OpenOptions::new()
-            .create_new(true)
+            .create(true)
+            .read(true)
             .write(true)
-            .open(&guard.staged)
+            .truncate(offset == 0)
+            .open(&staged)
             .await?;
+        if file.metadata().await?.len() != offset {
+            return Err(CoreError::Transfer(
+                "Временный файл изменился во время подключения".into(),
+            ));
+        }
+        let mut hasher = dc_proto::merkle::TigerTreeHasher::for_file_size(size);
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut done = 0;
+        while done < offset {
+            let count = (offset - done).min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..count]).await?;
+            hasher.update(&buffer[..count]);
+            done += count as u64;
+        }
         self.transfers.write().insert(
             guard.key.clone(),
             TransferSnapshot {
@@ -1234,48 +1363,45 @@ impl TransferManager {
                 peer_nick: peer.to_owned(),
                 direction: "download".into(),
                 size,
-                done_bytes: 0,
+                done_bytes: offset,
                 speed_bps: 0,
                 segments: 1,
                 flags: "NMDC".into(),
             },
         );
-        let result = async {
-            let mut hasher = dc_proto::merkle::TigerTreeHasher::for_file_size(size);
-            let mut buffer = vec![0u8; 64 * 1024];
-            let mut done = 0;
-            let started = Instant::now();
-            while done < size {
-                let count = (size - done).min(buffer.len() as u64) as usize;
-                tokio::time::timeout(
-                    Duration::from_secs(20),
-                    stream.read_exact(&mut buffer[..count]),
-                )
-                .await
-                .map_err(|_| CoreError::Transfer("Передача NMDC остановилась".into()))??;
-                self.dl_limiter.consume(count).await;
-                file.write_all(&buffer[..count]).await?;
-                hasher.update(&buffer[..count]);
-                done += count as u64;
-                if let Some(progress) = self.transfers.write().get_mut(&guard.key) {
-                    progress.done_bytes = done;
-                    progress.speed_bps =
-                        (done as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
-                }
+        let started = Instant::now();
+        while done < size {
+            let capacity = (size - done).min(buffer.len() as u64) as usize;
+            let count = tokio::time::timeout(
+                Duration::from_secs(20),
+                stream.read(&mut buffer[..capacity]),
+            )
+            .await
+            .map_err(|_| CoreError::Transfer("Передача NMDC остановилась".into()))??;
+            if count == 0 {
+                return Err(CoreError::Transfer("Участник прервал передачу NMDC".into()));
             }
-            if hasher.finalize().root.to_base32() != item.tth {
-                return Err(CoreError::Transfer(
-                    "Контрольная сумма файла NMDC не совпала".into(),
-                ));
+            self.dl_limiter.consume(count).await;
+            file.write_all(&buffer[..count]).await?;
+            hasher.update(&buffer[..count]);
+            done += count as u64;
+            if let Some(progress) = self.transfers.write().get_mut(&guard.key) {
+                progress.done_bytes = done;
+                progress.speed_bps =
+                    ((done - offset) as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
             }
-            file.sync_all().await?;
-            Ok::<_, CoreError>(())
         }
-        .await;
+        if hasher.finalize().root.to_base32() != item.tth {
+            drop(file);
+            tokio::fs::remove_file(&staged).await?;
+            return Err(CoreError::Transfer(
+                "Контрольная сумма файла NMDC не совпала".into(),
+            ));
+        }
+        file.sync_all().await?;
         drop(file);
-        result?;
         self.storage.finish_queue_download(
-            &guard.staged,
+            &staged,
             item,
             &FinishedTransfer {
                 id: 0,
@@ -1288,6 +1414,7 @@ impl TransferManager {
                 finished_at: Utc::now().timestamp(),
             },
         )?;
+        let _ = tokio::fs::remove_file(staged).await;
         Ok(())
     }
 
@@ -1303,7 +1430,7 @@ impl TransferManager {
         let limit = if identifier.starts_with("TTH/") {
             64 * 1024
         } else {
-            32 * 1024 * 1024
+            MAX_FILELIST_BYTES
         };
         let [kind, "file", name, "0", len] = fields.as_slice() else {
             return Err(CoreError::Transfer(format!(

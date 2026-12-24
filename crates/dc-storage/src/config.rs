@@ -50,6 +50,8 @@ pub struct AppConfig {
     // Identity
     pub nick: String,
     pub ignored_users: Vec<(String, String)>,
+    pub log_public_chats: bool,
+    pub log_private_chats: bool,
     pub description: String,
     pub email: String,
     pub upload_speed: String,
@@ -121,6 +123,9 @@ pub struct AppConfig {
     pub recent_hubs: Vec<String>,
     pub show_sidebar: bool,
     pub show_transfer_dock: bool,
+    pub transfer_dock_height: u32,
+    pub transfer_dock_eta: bool,
+    pub transfer_dock_size: bool,
 }
 
 impl Default for AppConfig {
@@ -128,6 +133,8 @@ impl Default for AppConfig {
         Self {
             nick: "FrostDCUser".to_string(),
             ignored_users: Vec::new(),
+            log_public_chats: false,
+            log_private_chats: false,
             description: "FrostDC".to_string(),
             email: String::new(),
             upload_speed: "100".to_string(),
@@ -200,6 +207,9 @@ impl Default for AppConfig {
             recent_hubs: Vec::new(),
             show_sidebar: true,
             show_transfer_dock: false,
+            transfer_dock_height: 136,
+            transfer_dock_eta: true,
+            transfer_dock_size: true,
         }
     }
 }

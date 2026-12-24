@@ -94,10 +94,17 @@ async fn nmdc_browser_fetches_filelist_and_advertised_avatar() {
                 let mut socket = BufReader::new(peer.accept().await.unwrap().0);
                 socket.get_mut().write_all(b"$MyNick Peer|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
                 read_until(&mut socket, b'|', b"$Key ").await;
-                socket.get_mut().write_all(b"$Direction Upload 42|$Key test|").await.unwrap();
-                let request = read_until(&mut socket, b'|', b"$ADCGET ").await;
-                assert_eq!(request, format!("$ADCGET file {ident} 0 -1|").as_bytes());
-                socket.get_mut().write_all(format!("$ADCSND file {ident} 0 {}|", payload.len()).as_bytes()).await.unwrap();
+                if ident == "files.xml.bz2" {
+                    socket.get_mut().write_all(b"$Supports XmlBZList|$Direction Upload 42|$Key test|").await.unwrap();
+                    assert_eq!(read_until(&mut socket, b'|', b"$Get ").await, b"$Get files.xml.bz2$1|");
+                    socket.get_mut().write_all(format!("$FileLength {}|", payload.len()).as_bytes()).await.unwrap();
+                    read_until(&mut socket, b'|', b"$Send|").await;
+                } else {
+                    socket.get_mut().write_all(b"$Supports ADCGet|$Direction Upload 42|$Key test|").await.unwrap();
+                    let request = read_until(&mut socket, b'|', b"$ADCGET ").await;
+                    assert_eq!(request, format!("$ADCGET file {ident} 0 -1|").as_bytes());
+                    socket.get_mut().write_all(format!("$ADCSND file {ident} 0 {}|", payload.len()).as_bytes()).await.unwrap();
+                }
                 socket.get_mut().write_all(&payload).await.unwrap();
             }
         });
@@ -241,7 +248,7 @@ enum QueueRoute {
     NatIp6,
 }
 
-async fn check_nmdc_queue(route: QueueRoute, corrupt: bool) {
+async fn check_nmdc_queue(route: QueueRoute, corrupt: bool, resume: bool) {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (dir, engine) = engine().await;
         let handle = engine.handle();
@@ -254,6 +261,10 @@ async fn check_nmdc_queue(route: QueueRoute, corrupt: bool) {
         let proof_addr = proof.as_ref().map(|listener| listener.local_addr().unwrap());
         let payload = vec![b'Q'; 300_000];
         let hash = compute_subtree_root(&payload).to_base32();
+        let offset = if resume { 70_000 } else { 0 };
+        if resume {
+            std::fs::write(dir.path().join(format!(".frostdc-{hash}.nmdc-part")), &payload[..offset]).unwrap();
+        }
         let send_hash = hash.clone();
         let local_tcp = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
         let client_port = local_tcp.clone();
@@ -296,7 +307,7 @@ async fn check_nmdc_queue(route: QueueRoute, corrupt: bool) {
         } else { None };
         let peer_task = tokio::spawn(async move {
             async fn transfer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-                stream: S, hash: String, mut bytes: Vec<u8>, corrupt: bool,
+                stream: S, hash: String, mut bytes: Vec<u8>, corrupt: bool, offset: usize,
             ) {
                 let mut stream = BufReader::new(stream);
                 stream.get_mut().write_all(b"$MyNick Peer|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Direction Upload 42|$Key test|").await.unwrap();
@@ -307,10 +318,10 @@ async fn check_nmdc_queue(route: QueueRoute, corrupt: bool) {
                     assert_ne!(stream.read_until(b'|', &mut request).await.unwrap(), 0);
                     if request.starts_with(command) { break; }
                 }
-                assert_eq!(request, format!("$ADCGET file TTH/{hash} 0 -1|").as_bytes());
-                if corrupt { bytes[0] = b'X'; }
-                stream.get_mut().write_all(format!("$ADCSND file TTH/{hash} 0 {}|", bytes.len()).as_bytes()).await.unwrap();
-                stream.get_mut().write_all(&bytes).await.unwrap();
+                assert_eq!(request, format!("$ADCGET file TTH/{hash} {offset} -1|").as_bytes());
+                if corrupt { bytes[offset] = b'X'; }
+                stream.get_mut().write_all(format!("$ADCSND file TTH/{hash} {offset} {}|", bytes.len() - offset).as_bytes()).await.unwrap();
+                stream.get_mut().write_all(&bytes[offset..]).await.unwrap();
                 stream.get_mut().flush().await.unwrap();
                 stream.get_mut().shutdown().await.unwrap();
             }
@@ -321,9 +332,9 @@ async fn check_nmdc_queue(route: QueueRoute, corrupt: bool) {
             if let Some(tls) = tls {
                 let stream = tls.acceptor().accept(stream).await.unwrap();
                 assert_eq!(stream.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
-                transfer(stream, offer_hash, payload, corrupt).await;
+                transfer(stream, offer_hash, payload, corrupt, offset).await;
             } else {
-                transfer(stream, offer_hash, payload, corrupt).await;
+                transfer(stream, offer_hash, payload, corrupt, offset).await;
             }
         });
         let destination = dir.path().join("sample.txt");
@@ -358,26 +369,25 @@ async fn check_nmdc_queue(route: QueueRoute, corrupt: bool) {
 
 #[tokio::test]
 async fn nmdc_queue_downloads_from_discovered_source() {
-    check_nmdc_queue(QueueRoute::Direct, false).await;
+    check_nmdc_queue(QueueRoute::Direct, false, false).await;
 }
 
 #[tokio::test]
 async fn nmdc_queue_rejects_corrupted_payload() {
-    check_nmdc_queue(QueueRoute::Direct, true).await;
+    check_nmdc_queue(QueueRoute::Direct, true, false).await;
 }
 
 #[tokio::test]
 async fn nmdc_nat_queue_reuses_hub_connection_port() {
-    check_nmdc_queue(QueueRoute::Nat, false).await;
+    check_nmdc_queue(QueueRoute::Nat, false, false).await;
 }
 
 #[tokio::test]
 async fn nmdc_nat_ip6_queue_proves_address_and_uses_tls13() {
-    check_nmdc_queue(QueueRoute::NatIp6, false).await;
+    check_nmdc_queue(QueueRoute::NatIp6, false, false).await;
 }
 
-#[tokio::test]
-async fn nmdc_nat_passive_uploader_serves_tth_after_reverse_response() {
+async fn check_nmdc_nat_upload(profile_avatar: bool) {
     tokio::time::timeout(Duration::from_secs(12), async {
         let (dir, engine) = engine().await;
         let handle = engine.handle();
@@ -386,16 +396,32 @@ async fn nmdc_nat_passive_uploader_serves_tth_after_reverse_response() {
         let address = peer.local_addr().unwrap();
         let url = format!("dchub://{}", hub.local_addr().unwrap());
         let path = dir.path().join("sample.txt");
-        let bytes = vec![b'N'; 200_000];
-        std::fs::write(&path, &bytes).unwrap();
-        let hash = handle.add_temp_chat_share(&path, &url).unwrap().tth.to_base32();
+        let bytes = if profile_avatar {
+            vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31, 0, 3, 3, 2, 0, 239, 191, 107, 159, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+        } else {
+            vec![b'N'; 200_000]
+        };
+        let hash = if profile_avatar {
+            let mut config = handle.config();
+            config.slots = 0;
+            handle.save_config(config).unwrap();
+            handle.update_profile_avatar(Some(bytes.clone())).unwrap();
+            compute_subtree_root(&bytes).to_base32()
+        } else {
+            std::fs::write(&path, &bytes).unwrap();
+            handle.add_temp_chat_share(&path, &url).unwrap().tth.to_base32()
+        };
         let fixture = tokio::spawn(async move {
             let mut socket = BufReader::new(hub.accept().await.unwrap().0);
             let hub_client_port = socket.get_ref().peer_addr().unwrap().port();
             socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
             read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
-            socket.get_mut().write_all(b"$Hello Tester|").await.unwrap();
+            socket.get_mut().write_all(b"$Supports Avatar|$Hello Tester|").await.unwrap();
             read_until(&mut socket, b'|', b"$MyINFO ").await;
+            if profile_avatar {
+                let announced = read_until(&mut socket, b'|', b"$Avatar ").await;
+                assert_eq!(announced, format!("$Avatar {hash}|").as_bytes());
+            }
             socket.get_mut().write_all(b"$MyINFO $ALL Peer <Test V:1.0,M:P,H:1/0/0,S:1>$ $100\x21$$123$|$RevConnectToMe Peer Tester|").await.unwrap();
             let offer = read_until(&mut socket, b'|', b"$ConnectToMe Peer ").await;
             assert_eq!(offer, format!("$ConnectToMe Peer 127.0.0.1:{hub_client_port}N Tester|").as_bytes());
@@ -415,9 +441,182 @@ async fn nmdc_nat_passive_uploader_serves_tth_after_reverse_response() {
             let mut received = vec![0; bytes.len()];
             socket.read_exact(&mut received).await.unwrap();
             assert_eq!(received, bytes);
+            if !profile_avatar {
+                socket.get_mut().write_all(b"$GetListLen|$Get files.xml.bz2$1|").await.unwrap();
+                let reported = read_until(&mut socket, b'|', b"$ListLen ").await;
+                let length = std::str::from_utf8(&reported).unwrap()
+                    .trim_end_matches('|').strip_prefix("$ListLen ").unwrap()
+                    .parse::<usize>().unwrap();
+                assert_eq!(
+                    read_until(&mut socket, b'|', b"$FileLength ").await,
+                    format!("$FileLength {length}|").as_bytes(),
+                );
+                socket.get_mut().write_all(b"$Send|").await.unwrap();
+                let mut filelist = vec![0; length];
+                socket.read_exact(&mut filelist).await.unwrap();
+                assert!(filelist.starts_with(b"BZh"));
+            }
         });
         handle.connect_hub(&url, Vec::new()).await.unwrap();
         fixture.await.unwrap();
         handle.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn nmdc_queue_resumes_a_saved_partial_file() {
+    check_nmdc_queue(QueueRoute::Direct, false, true).await;
+}
+
+#[tokio::test]
+async fn nmdc_nat_passive_uploader_serves_tth_after_reverse_response() {
+    check_nmdc_nat_upload(false).await;
+}
+
+#[tokio::test]
+async fn nmdc_announces_and_serves_own_avatar_even_without_upload_slots() {
+    check_nmdc_nat_upload(true).await;
+}
+
+#[tokio::test]
+async fn nmdc_active_search_routes_udp_response_to_the_connected_hub() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine_with_mode(true).await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = hub.local_addr().unwrap();
+        let url = format!("dchub://{endpoint}");
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            socket
+                .get_mut()
+                .write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|")
+                .await
+                .unwrap();
+            read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
+            socket
+                .get_mut()
+                .write_all(
+                    b"$Supports SearchRule PortTest|$Hello Tester|$SearchRule Min 3$$IntPas -1|",
+                )
+                .await
+                .unwrap();
+            read_until(&mut socket, b'|', b"$MyINFO ").await;
+            let search = read_until(&mut socket, b'|', b"$Search ").await;
+            let address = std::str::from_utf8(&search)
+                .unwrap()
+                .split_ascii_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<std::net::SocketAddr>()
+                .unwrap();
+            let dfs = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            dfs.send_to(
+                b"$SR Peer spoof.txt\x0542 1/5\x05TTH:ABC (127.0.0.1:1)|",
+                address,
+            )
+            .await
+            .unwrap();
+            dfs.send_to(
+                format!("$SR Peer sample.txt\x0542 1/5\x05TTH:ABC ({endpoint})|").as_bytes(),
+                address,
+            )
+            .await
+            .unwrap();
+            let probe = read_until(&mut socket, b'|', b"$PortTest ").await;
+            let probe = std::str::from_utf8(&probe).unwrap();
+            assert!(probe.ends_with(&format!(" {}|", address.port())));
+            let token = "abcd1234abcd1234abcd1234abcd1234";
+            dfs.send_to(format!("$PortTest {token}|").as_bytes(), address)
+                .await
+                .unwrap();
+            socket
+                .get_mut()
+                .write_all(format!("$PortTest {} udp {token}|", address.port()).as_bytes())
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle.snapshot().hubs.iter().any(|hub| hub.connected) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle
+            .search_on_hub(
+                dc_core::SearchQuery {
+                    text: "sample".into(),
+                    ..Default::default()
+                },
+                Some(&url),
+            )
+            .await;
+        loop {
+            let search = handle.snapshot().search_results;
+            if !search.is_empty() {
+                assert_eq!(search.len(), 1);
+                assert_eq!(search[0].file_name, "sample.txt");
+                assert_eq!(search[0].hub_url, url);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.probe_nmdc_ports(&url).await.unwrap();
+        while !handle.snapshot().hubs[0]
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("пакет UDP получен"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(handle.probe_nmdc_ports(&url).await.is_err());
+        handle.shutdown().await;
+        fixture.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn nmdc_quicklist_authenticates_with_salt_and_reads_zpipe() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine().await;
+        let handle = engine.handle();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", listener.local_addr().unwrap());
+        handle.add_favorite_hub(dc_storage::FavoriteHub {
+            address: url.clone(), password: "fixture-password".into(), ..Default::default()
+        }).unwrap();
+        let fixture = tokio::spawn(async move {
+            use std::io::Write;
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Supports QuickList SaltPass ZPipe0|").await.unwrap();
+            read_until(&mut socket, b'|', b"$Key ").await;
+            let mut identity = Vec::new();
+            socket.read_until(b'|', &mut identity).await.unwrap();
+            assert!(identity.starts_with(b"$MyINFO $ALL Tester "));
+            let salt = b"fixture-salt";
+            socket.get_mut().write_all(format!("$GetPass {}|", dc_proto::encode_base32(salt)).as_bytes()).await.unwrap();
+            let response = read_until(&mut socket, b'|', b"$MyPass ").await;
+            let expected = dc_proto::encode_base32(&dc_proto::tiger_digest(b"fixture-passwordfixture-salt"));
+            assert_eq!(response, format!("$MyPass {expected}|").as_bytes());
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(b"$MyINFO $ALL Tester <Test V:1.0,M:P,H:1/0/0,S:1>$ $100\x01$$123$|$HubName Compressed fixture|").unwrap();
+            let compressed = encoder.finish().unwrap();
+            let mut wire = b"$ZOn|".to_vec();
+            wire.extend_from_slice(&compressed);
+            wire.extend_from_slice(b"$HubTopic Plain trailing bytes|");
+            socket.get_mut().write_all(&wire).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        loop {
+            let snapshot = handle.snapshot();
+            if snapshot.hubs.iter().any(|hub| hub.connected && hub.name == "Compressed fixture" && hub.topic == "Plain trailing bytes") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.shutdown().await;
+        fixture.abort();
     }).await.unwrap();
 }

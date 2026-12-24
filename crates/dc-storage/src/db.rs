@@ -46,6 +46,16 @@ pub struct QueueSourceRecord {
     pub hub_url: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct ChatHistoryRecord {
+    pub from: String,
+    pub to: Option<String>,
+    pub text: String,
+    pub timestamp: i64,
+    pub private: bool,
+    pub outgoing: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FinishedTransfer {
     pub id: i64,
@@ -134,6 +144,18 @@ impl Storage {
                 hub_url TEXT NOT NULL,
                 PRIMARY KEY (tth, cid, hub_url)
             );
+
+            CREATE TABLE IF NOT EXISTS chat_history (
+                id        INTEGER PRIMARY KEY,
+                hub_url   TEXT NOT NULL,
+                sender    TEXT NOT NULL,
+                recipient TEXT,
+                message   TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                private   INTEGER NOT NULL,
+                outgoing  INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_history_hub ON chat_history(hub_url, private, id);
 
             CREATE TABLE IF NOT EXISTS finished_transfers (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -430,6 +452,15 @@ impl Storage {
         Ok(())
     }
 
+    pub fn queue_item_enabled(&self, tth: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_items WHERE tth = ?1 AND priority > 0)",
+            params![tth],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn list_queue_sources(&self, tth: &str) -> Result<Vec<QueueSourceRecord>, StorageError> {
         let conn = self.conn.lock();
         let mut stmt = conn
@@ -502,6 +533,51 @@ impl Storage {
         let conn = self.conn.lock();
         let removed = conn.execute("DELETE FROM queue_items WHERE tth = ?1", params![tth])?;
         Ok(removed)
+    }
+
+    pub fn record_chat_history(
+        &self,
+        hub: &str,
+        message: &ChatHistoryRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO chat_history(hub_url, sender, recipient, message, timestamp, private, outgoing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![hub, message.from, message.to, message.text, message.timestamp, message.private, message.outgoing],
+        )?;
+        conn.execute(
+            "DELETE FROM chat_history WHERE hub_url = ?1 AND private = ?2 AND id < (
+                SELECT id FROM chat_history WHERE hub_url = ?1 AND private = ?2 ORDER BY id DESC LIMIT 1 OFFSET 1999
+            )",
+            params![hub, message.private],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_history(
+        &self,
+        hub: &str,
+        public: bool,
+        private: bool,
+    ) -> Result<Vec<ChatHistoryRecord>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT sender, recipient, message, timestamp, private, outgoing FROM chat_history
+             WHERE hub_url = ?1 AND ((private = 0 AND ?2) OR (private = 1 AND ?3))
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![hub, public, private], |row| {
+            Ok(ChatHistoryRecord {
+                from: row.get(0)?,
+                to: row.get(1)?,
+                text: row.get(2)?,
+                timestamp: row.get(3)?,
+                private: row.get(4)?,
+                outgoing: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn record_finished_transfer(&self, ft: &FinishedTransfer) -> Result<(), StorageError> {

@@ -10,6 +10,8 @@ pub mod hub;
 pub mod hublist;
 pub mod ipfilter;
 mod nmdc_nat;
+mod nmdc_search;
+mod nmdc_zlib;
 pub mod rate_limit;
 pub mod search;
 pub mod segments;
