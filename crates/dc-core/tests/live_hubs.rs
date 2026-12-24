@@ -2,6 +2,15 @@ use dc_core::DcEngine;
 use dc_storage::{AppConfig, AppPaths};
 use std::time::Duration;
 
+fn download_fixture(name: &str, size: u64) -> bool {
+    let name = name.to_ascii_lowercase();
+    (1..=1024 * 1024).contains(&size)
+        && (matches!(
+            name.as_str(),
+            "sha256sums" | "sha256sums.txt" | "gpl-3.0.txt" | "gpl-2.0.txt"
+        ) || (name.starts_with("ubuntu-") && name.ends_with(".iso.torrent")))
+}
+
 #[tokio::test]
 #[ignore = "connects to public hubs configured via FROSTDC_LIVE_HUBS"]
 async fn public_login() {
@@ -39,6 +48,9 @@ async fn public_login() {
         .to_string_lossy()
         .into_owned();
     config.enable_dht = false;
+    config.tcp_port = 0;
+    config.tls_port = 0;
+    config.udp_port = 0;
     config.auto_update_geoip = false;
     config.save(&paths.config_file).unwrap();
     let engine = DcEngine::start(paths).await.unwrap();
@@ -107,6 +119,7 @@ async fn public_login() {
     }
     let results = handle.snapshot().search_results;
     let mut missing = Vec::new();
+    let mut peer_lists = std::collections::HashMap::new();
     if check_filelists {
         let probes = snapshot
             .hubs
@@ -145,51 +158,79 @@ async fn public_login() {
                         )
                         .await;
                         match outcome {
-                            Ok(Ok(_)) => {
+                            Ok(Ok(list)) => {
                                 println!("{url} | файллист получен");
-                                return (url, true);
+                                return (url, Some(list));
                             }
                             Ok(Err(error)) => println!("{url} | файллист: {error}"),
                             Err(_) => println!("{url} | участник не ответил за 12 секунд"),
                         }
                     }
-                    (url, false)
+                    (url, None)
                 })
             })
             .collect::<Vec<_>>();
         for probe in probes {
-            let (url, passed) = probe.await.unwrap();
-            if !passed {
+            let (url, list) = probe.await.unwrap();
+            if let Some(list) = list {
+                peer_lists.insert(url, list);
+            } else {
                 missing.push(format!("{url} · файллист"));
             }
         }
     }
     if check_downloads {
+        let loaded = handle.loaded_filelists();
         for hub in snapshot.hubs.iter().filter(|hub| hub.connected) {
             let mut candidates: Vec<_> = results
                 .iter()
                 .filter(|result| {
-                    let name = result.file_name.to_ascii_lowercase();
                     result.hub_url == hub.url
                         && !result.is_dir
-                        && result.size > 0
-                        && result.size <= 1024 * 1024
                         && result.tth.is_some()
-                        && (name == "sha256sums"
-                            || name == "sha256sums.txt"
-                            || (name.starts_with("ubuntu-") && name.ends_with(".iso.torrent")))
+                        && download_fixture(&result.file_name, result.size)
                 })
                 .collect();
             candidates.sort_by_key(|result| (result.free_slots == 0, result.size));
+
+            let mut from_filelist = Vec::new();
+            if let Some(label) = peer_lists.get(&hub.url) {
+                if let Some((_, root)) = loaded.iter().find(|(name, _)| name == label) {
+                    let mut dirs = vec![root];
+                    while let Some(dir) = dirs.pop() {
+                        from_filelist.extend(
+                            dir.files
+                                .iter()
+                                .filter(|file| {
+                                    download_fixture(&file.name, file.size)
+                                        && file.tth.parse::<dc_proto::TthValue>().is_ok()
+                                })
+                                .map(|file| (Some(label.as_str()), file.tth.as_str(), file.size)),
+                        );
+                        dirs.extend(dir.dirs.iter());
+                    }
+                }
+            }
+            from_filelist.sort_by_key(|(_, _, size)| *size);
+            let candidates = from_filelist.into_iter().take(1).chain(
+                candidates
+                    .into_iter()
+                    .filter_map(|result| Some((None, result.tth.as_deref()?, result.size))),
+            );
             let mut attempted = std::collections::HashSet::new();
             let mut downloaded = false;
-            for candidate in candidates {
-                let hash = candidate.tth.as_deref().unwrap();
+            for (list, hash, size) in candidates {
                 if !attempted.insert(hash) {
                     continue;
                 }
                 let name = format!("{hash}.fixture");
-                handle.add_queue_item(hash, &name, candidate.size).unwrap();
+                if let Some(list) = list {
+                    handle
+                        .queue_filelist_entry(list, hash, &name, size, None)
+                        .unwrap();
+                } else {
+                    handle.add_queue_item(hash, &name, size).unwrap();
+                }
                 let file = folder.path().join("download").join(name);
                 let completed = tokio::time::timeout(Duration::from_secs(40), async {
                     loop {
@@ -213,8 +254,8 @@ async fn public_login() {
                 }
                 let _ = handle.remove_queue_item(hash);
                 println!(
-                    "{} | очередь: контрольный файл не получен ({} байт, {} свободных слотов)",
-                    hub.url, candidate.size, candidate.free_slots
+                    "{} | очередь: контрольный файл не получен ({size} байт)",
+                    hub.url
                 );
                 if attempted.len() >= 2 {
                     break;
@@ -237,7 +278,7 @@ async fn public_login() {
             }
             if attempted.is_empty() {
                 println!(
-                    "{} | очередь: не найден небольшой контрольный файл Ubuntu",
+                    "{} | очередь: не найден небольшой контрольный файл",
                     hub.url
                 );
             }

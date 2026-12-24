@@ -620,3 +620,58 @@ async fn nmdc_quicklist_authenticates_with_salt_and_reads_zpipe() {
         fixture.abort();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn nmdc_redirect_requires_its_own_password() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine().await;
+        let handle = engine.handle();
+        let original = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", original.local_addr().unwrap());
+        let target = redirect.local_addr().unwrap();
+        handle
+            .add_favorite_hub(dc_storage::FavoriteHub {
+                address: url.clone(),
+                password: "original-only".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let from = tokio::spawn(async move {
+            let mut socket = BufReader::new(original.accept().await.unwrap().0);
+            socket
+                .get_mut()
+                .write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|")
+                .await
+                .unwrap();
+            read_until(&mut socket, b'|', b"$ValidateNick Tester|").await;
+            socket.get_mut().write_all(b"$GetPass|").await.unwrap();
+            assert_eq!(
+                read_until(&mut socket, b'|', b"$MyPass ").await,
+                b"$MyPass original-only|"
+            );
+            socket
+                .get_mut()
+                .write_all(format!("$ForceMove dchub://{target}|").as_bytes())
+                .await
+                .unwrap();
+        });
+        let to = tokio::spawn(async move {
+            let mut socket = BufReader::new(redirect.accept().await.unwrap().0);
+            socket
+                .get_mut()
+                .write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|")
+                .await
+                .unwrap();
+            read_until(&mut socket, b'|', b"$ValidateNick Tester|").await;
+            socket.get_mut().write_all(b"$GetPass|").await.unwrap();
+            assert_eq!(socket.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+        });
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        from.await.unwrap();
+        to.await.unwrap();
+        handle.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
