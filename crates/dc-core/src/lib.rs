@@ -9,6 +9,7 @@ pub mod geoip;
 pub mod hub;
 pub mod hublist;
 pub mod ipfilter;
+mod nmdc_nat;
 pub mod rate_limit;
 pub mod search;
 pub mod segments;

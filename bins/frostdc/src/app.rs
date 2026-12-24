@@ -721,7 +721,17 @@ impl State {
                 let count = dir
                     .files
                     .iter()
-                    .filter(|f| engine.add_queue_item(&f.tth, &f.name, f.size).is_ok())
+                    .filter(|f| {
+                        engine
+                            .queue_filelist_entry(
+                                &ui.get_list_name(),
+                                &f.tth,
+                                &f.name,
+                                f.size,
+                                None,
+                            )
+                            .is_ok()
+                    })
                     .count();
                 ui.set_notice(
                     format!(
@@ -823,7 +833,25 @@ impl State {
                     let Some(folder) = rfd::FileDialog::new().pick_folder() else {
                         return Ok(());
                     };
-                    engine.add_queue_item_in(key, &row.title, size, &folder)?;
+                    if ui.get_page() == 5 {
+                        engine.queue_filelist_entry(
+                            &ui.get_list_name(),
+                            key,
+                            &row.title,
+                            size,
+                            Some(&folder),
+                        )?;
+                    } else {
+                        engine.add_queue_item_in(key, &row.title, size, &folder)?;
+                    }
+                } else if ui.get_page() == 5 {
+                    engine.queue_filelist_entry(
+                        &ui.get_list_name(),
+                        key,
+                        &row.title,
+                        size,
+                        None,
+                    )?;
                 } else {
                     engine.add_queue_item(key, &row.title, size)?;
                 }

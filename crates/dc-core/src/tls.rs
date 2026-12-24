@@ -78,6 +78,31 @@ impl TlsMaterial {
             .with_no_client_auth();
         Ok(TlsConnector::from(Arc::new(config)))
     }
+    pub(crate) fn nat_ip6_acceptor(&self) -> Result<TlsAcceptor, CoreError> {
+        let config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(self.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone())),
+            )
+            .map_err(|error| CoreError::Tls(error.to_string()))?;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    pub(crate) fn nat_ip6_connector(&self) -> Result<TlsConnector, CoreError> {
+        let config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(KeyprintVerifier {
+                expected_keyprint: None,
+            }))
+            .with_client_auth_cert(
+                vec![CertificateDer::from(self.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone())),
+            )
+            .map_err(|error| CoreError::Tls(error.to_string()))?;
+        Ok(TlsConnector::from(Arc::new(config)))
+    }
+
     /// Presents the local DC certificate on peer connections that request mutual TLS.
     pub fn peer_connector(
         &self,

@@ -32,6 +32,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 
+trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
+
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +149,14 @@ impl Drop for UploadPermit {
     }
 }
 
+struct NmdcUploadConnection<'a>(&'a AtomicUsize);
+
+impl Drop for NmdcUploadConnection<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct NmdcIncoming {
     ip: Option<std::net::IpAddr>,
     tls: bool,
@@ -255,6 +266,7 @@ impl TransferManager {
         encoding: &NmdcEncoding,
         identifier: &str,
         hub: &str,
+        download: Option<&QueueItemRecord>,
     ) -> Result<Vec<u8>, CoreError> {
         let mut socket = tokio::time::timeout(Duration::from_secs(12), receiver)
             .await
@@ -263,16 +275,15 @@ impl TransferManager {
             })?
             .map_err(|_| CoreError::Transfer("Входящий запрос NMDC отменён".into()))?;
         if tls {
-            let mut socket = self
-                .tls
-                .acceptor()
-                .accept(socket)
-                .await
-                .map_err(|e| CoreError::Tls(e.to_string()))?;
-            self.nmdc_download(&mut socket, nick, peer, encoding, identifier, hub)
+            let mut socket =
+                tokio::time::timeout(Duration::from_secs(12), self.tls.acceptor().accept(socket))
+                    .await
+                    .map_err(|_| CoreError::Tls("Ожидание рукопожатия NMDC истекло".into()))?
+                    .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.nmdc_download(&mut socket, nick, peer, encoding, identifier, hub, download)
                 .await
         } else {
-            self.nmdc_download(&mut socket, nick, peer, encoding, identifier, hub)
+            self.nmdc_download(&mut socket, nick, peer, encoding, identifier, hub, download)
                 .await
         }
     }
@@ -533,23 +544,53 @@ impl TransferManager {
     {
         let peer_nick = first_mynick
             .trim_start_matches("$MyNick ")
-            .trim_end_matches('|')
-            .to_string();
-        let identity = format!("nmdc:{peer_nick}:{}", peer_addr.ip());
-        let lock = b"EXTENDEDPROTOCOLABCABCABCABCABCABC";
-        let my_hdr = format!(
-            "$MyNick {}|$Lock {} Pk=FrostDC|",
-            self.nick,
-            String::from_utf8_lossy(lock)
-        );
-        stream.write_all(my_hdr.as_bytes()).await?;
+            .trim_end_matches('|');
+        let encoding = NmdcEncoding::utf8();
+        self.nmdc_greeting(stream, &self.nick, &encoding, "")
+            .await?;
+        self.serve_nmdc_requests(stream, peer_nick, peer_addr, &encoding, false)
+            .await
+    }
 
-        let enc = NmdcEncoding::utf8();
+    async fn nmdc_greeting<S: AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        nick: &str,
+        encoding: &NmdcEncoding,
+        hub: &str,
+    ) -> Result<(), CoreError> {
+        let reference = dc_proto::HubUrl::parse(hub)
+            .ok()
+            .filter(|_| !hub.is_empty())
+            .map(|url| format!("Ref={}", url.socket_addr_str()))
+            .unwrap_or_default();
+        stream
+            .write_all(&encoding.encode(&format!(
+                "$MyNick {nick}|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=FrostDC{reference}|"
+            )))
+            .await?;
+        Ok(())
+    }
+
+    async fn serve_nmdc_requests<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        peer_nick: &str,
+        peer_addr: SocketAddr,
+        enc: &NmdcEncoding,
+        tls: bool,
+    ) -> Result<(), CoreError> {
+        let identity = format!("nmdc:{peer_nick}:{}", peer_addr.ip());
         loop {
-            let Ok(line) = read_line_delimited(stream, b'|', MAX_HEADER_BYTES).await else {
+            let Ok(Ok(line)) = tokio::time::timeout(
+                Duration::from_secs(45),
+                read_frame(stream, b'|', MAX_HEADER_BYTES),
+            )
+            .await
+            else {
                 return Ok(());
             };
-            match NmdcCommand::parse_bytes(line.as_bytes(), &enc) {
+            match NmdcCommand::parse_bytes(&line, enc) {
                 NmdcCommand::Lock {
                     lock: peer_lock, ..
                 } => {
@@ -578,19 +619,23 @@ impl TransferManager {
                         TransferCompression::None
                     };
                     let _ = peer_addr;
-                    self.handle_get_request(
-                        stream,
-                        &kind,
-                        &identifier,
-                        start,
-                        bytes,
-                        comp,
-                        &peer_nick,
-                        &identity,
-                        false,
-                        true,
-                    )
-                    .await?;
+                    if !self
+                        .handle_get_request(
+                            stream,
+                            &kind,
+                            &identifier,
+                            start,
+                            bytes,
+                            comp,
+                            peer_nick,
+                            &identity,
+                            tls,
+                            true,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 }
                 _ => {}
             }
@@ -673,17 +718,18 @@ impl TransferManager {
                 } else {
                     (req_bytes as u64).min(avail)
                 };
-                let mut file = std::fs::File::open(&real_path)?;
-                file.seek(SeekFrom::Start(start))?;
-                let mut plain = vec![0u8; to_send as usize];
-                file.read_exact(&mut plain)?;
-
-                let (payload, flag_opt) = match compression {
-                    TransferCompression::None => (plain, None),
-                    c => {
-                        let comp = c.compress(&plain)?;
-                        (comp, c.flag_name())
+                let (payload, flag_opt) = if compression == TransferCompression::None {
+                    (None, None)
+                } else {
+                    if to_send > 32 * 1024 * 1024 {
+                        send_not_found(stream, is_nmdc).await?;
+                        return Ok(false);
                     }
+                    let mut file = tokio::fs::File::open(&real_path).await?;
+                    tokio::io::AsyncSeekExt::seek(&mut file, SeekFrom::Start(start)).await?;
+                    let mut plain = vec![0u8; to_send as usize];
+                    file.read_exact(&mut plain).await?;
+                    (Some(compression.compress(&plain)?), compression.flag_name())
                 };
 
                 // Framing convention: for compressed streams we include the compressed byte length
@@ -697,13 +743,16 @@ impl TransferManager {
                     match flag_opt {
                         Some(fl) => format!(
                             "CSND file TTH/{tth} {start} {to_send} {fl} CL{}\n",
-                            payload.len()
+                            payload.as_ref().map_or(0, Vec::len)
                         ),
                         None => format!("CSND file TTH/{tth} {start} {to_send}\n"),
                     }
                 };
 
-                let key = format!("UL:{tth}:{peer_nick}");
+                let key = format!(
+                    "UL:{tth}:{peer_nick}:{}",
+                    dc_proto::Pid::generate().to_base32()
+                );
                 let file_name = real_path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -725,17 +774,36 @@ impl TransferManager {
                 );
 
                 let started = Instant::now();
-                stream.write_all(hdr.as_bytes()).await?;
-                self.ul_limiter.consume(payload.len()).await;
-                stream.write_all(&payload).await?;
-                stream.flush().await?;
-
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                if let Some(snap) = self.transfers.write().get_mut(&key) {
-                    snap.done_bytes = to_send;
-                    snap.speed_bps = (payload.len() as f64 / elapsed) as u64;
+                let result = async {
+                    stream.write_all(hdr.as_bytes()).await?;
+                    if let Some(payload) = payload {
+                        self.ul_limiter.consume(payload.len()).await;
+                        stream.write_all(&payload).await?;
+                    } else {
+                        let mut file = tokio::fs::File::open(&real_path).await?;
+                        tokio::io::AsyncSeekExt::seek(&mut file, SeekFrom::Start(start)).await?;
+                        let mut buffer = vec![0u8; 64 * 1024];
+                        let mut sent = 0;
+                        while sent < to_send {
+                            let count = (to_send - sent).min(buffer.len() as u64) as usize;
+                            file.read_exact(&mut buffer[..count]).await?;
+                            self.ul_limiter.consume(count).await;
+                            stream.write_all(&buffer[..count]).await?;
+                            sent += count as u64;
+                            if let Some(progress) = self.transfers.write().get_mut(&key) {
+                                progress.done_bytes = sent;
+                                progress.speed_bps = (sent as f64
+                                    / started.elapsed().as_secs_f64().max(0.001))
+                                    as u64;
+                            }
+                        }
+                    }
+                    stream.flush().await?;
+                    Ok::<_, CoreError>(())
                 }
+                .await;
                 self.transfers.write().remove(&key);
+                result?;
                 if start + to_send >= file_size {
                     let _ = self.storage.record_finished_transfer(&FinishedTransfer {
                         id: 0,
@@ -794,6 +862,7 @@ impl TransferManager {
         enc: &NmdcEncoding,
         identifier: &str,
         hub: &str,
+        download: Option<&QueueItemRecord>,
     ) -> Result<Vec<u8>, CoreError> {
         let mut tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr))
             .await
@@ -804,16 +873,186 @@ impl TransferManager {
             let connector = self.tls.peer_connector(None)?;
             let sni =
                 rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
-            let mut stream = connector
-                .connect(sni, tcp)
-                .await
-                .map_err(|e| CoreError::Tls(e.to_string()))?;
-            self.nmdc_download(&mut stream, local_nick, peer, enc, identifier, hub)
-                .await
+            let mut stream =
+                tokio::time::timeout(Duration::from_secs(12), connector.connect(sni, tcp))
+                    .await
+                    .map_err(|_| CoreError::Tls("Ожидание рукопожатия NMDC истекло".into()))?
+                    .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.nmdc_download(
+                &mut stream,
+                local_nick,
+                peer,
+                enc,
+                identifier,
+                hub,
+                download,
+            )
+            .await
         } else {
-            self.nmdc_download(&mut tcp, local_nick, peer, enc, identifier, hub)
+            self.nmdc_download(&mut tcp, local_nick, peer, enc, identifier, hub, download)
                 .await
         }
+    }
+
+    pub(crate) async fn serve_nmdc_outgoing(
+        &self,
+        addr: SocketAddr,
+        tls: bool,
+        nick: &str,
+        peer: &str,
+        enc: &NmdcEncoding,
+        hub: &str,
+    ) -> Result<(), CoreError> {
+        let _permit = self.nmdc_upload_connection()?;
+        let socket = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr))
+            .await
+            .map_err(|_| CoreError::Transfer("TCP-порт участника недоступен".into()))??;
+        let stream: Box<dyn PeerStream> = if tls {
+            let name =
+                rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
+            Box::new(self.tls.peer_connector(None)?.connect(name, socket).await?)
+        } else {
+            Box::new(socket)
+        };
+        self.serve_nmdc_identified(stream, addr, tls, nick, peer, enc, hub)
+            .await
+    }
+
+    fn nmdc_upload_connection(&self) -> Result<NmdcUploadConnection<'_>, CoreError> {
+        let mut active = self.active_connections.load(Ordering::Relaxed);
+        loop {
+            if active >= self.max_connections {
+                return Err(CoreError::Transfer("Достигнут предел соединений".into()));
+            }
+            match self.active_connections.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => active = current,
+            }
+        }
+        Ok(NmdcUploadConnection(&self.active_connections))
+    }
+
+    pub(crate) async fn serve_nmdc_incoming(
+        &self,
+        receiver: tokio::sync::oneshot::Receiver<TcpStream>,
+        tls: bool,
+        nick: &str,
+        peer: &str,
+        enc: &NmdcEncoding,
+        hub: &str,
+    ) -> Result<(), CoreError> {
+        let _permit = self.nmdc_upload_connection()?;
+        let socket = tokio::time::timeout(Duration::from_secs(12), receiver)
+            .await
+            .map_err(|_| CoreError::Transfer("Участник не подключился к порту NMDC".into()))?
+            .map_err(|_| CoreError::Transfer("Ожидание NMDC отменено".into()))?;
+        let address = socket.peer_addr()?;
+        let stream: Box<dyn PeerStream> = if tls {
+            Box::new(self.tls.acceptor().accept(socket).await?)
+        } else {
+            Box::new(socket)
+        };
+        self.serve_nmdc_identified(stream, address, tls, nick, peer, enc, hub)
+            .await
+    }
+
+    async fn serve_nmdc_identified(
+        &self,
+        mut stream: Box<dyn PeerStream>,
+        address: SocketAddr,
+        tls: bool,
+        nick: &str,
+        peer: &str,
+        enc: &NmdcEncoding,
+        hub: &str,
+    ) -> Result<(), CoreError> {
+        self.nmdc_greeting(&mut stream, nick, enc, hub).await?;
+        let greeting = read_frame(&mut stream, b'|', MAX_HEADER_BYTES).await?;
+        if !matches!(NmdcCommand::parse_bytes(&greeting, enc), NmdcCommand::MyNick(received) if received == peer)
+        {
+            return Err(CoreError::Transfer(
+                "Подключился другой участник NMDC".into(),
+            ));
+        }
+        self.serve_nmdc_requests(&mut stream, peer, address, enc, tls)
+            .await
+    }
+
+    pub(crate) async fn nmdc_nat_transfer(
+        &self,
+        candidates: Vec<(SocketAddr, SocketAddr, bool)>,
+        server: bool,
+        nick: &str,
+        peer: &str,
+        encoding: &NmdcEncoding,
+        hub: &str,
+        download: Option<(&str, Option<&QueueItemRecord>)>,
+    ) -> Result<Vec<u8>, CoreError> {
+        let _permit = if download.is_none() {
+            Some(self.nmdc_upload_connection()?)
+        } else {
+            None
+        };
+        use futures::{stream::FuturesUnordered, StreamExt};
+        let mut attempts = FuturesUnordered::new();
+        for (local, remote, secure) in candidates {
+            attempts.push(async move {
+                if remote.is_ipv4() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let tcp = crate::nmdc_nat::dial(local, remote).await?;
+                let connect = async {
+                    let stream: Box<dyn PeerStream> = if secure && server {
+                        let acceptor = if remote.is_ipv6() {
+                            self.tls.nat_ip6_acceptor()?
+                        } else {
+                            self.tls.acceptor()
+                        };
+                        Box::new(acceptor.accept(tcp).await?)
+                    } else if secure {
+                        let connector = if remote.is_ipv6() {
+                            self.tls.nat_ip6_connector()?
+                        } else {
+                            self.tls.peer_connector(None)?
+                        };
+                        let name = rustls::pki_types::ServerName::try_from("localhost")
+                            .expect("valid server name");
+                        Box::new(connector.connect(name, tcp).await?)
+                    } else {
+                        Box::new(tcp)
+                    };
+                    Ok::<_, CoreError>((stream, remote, secure))
+                };
+                tokio::time::timeout(Duration::from_secs(7), connect)
+                    .await
+                    .map_err(|_| {
+                        CoreError::Transfer("Согласование TLS для NMDC NAT истекло".into())
+                    })?
+            });
+        }
+        let mut last_error = CoreError::Transfer("Нет адреса для NMDC NAT".into());
+        while let Some(attempt) = attempts.next().await {
+            match attempt {
+                Ok((mut stream, remote, secure)) => {
+                    drop(attempts);
+                    if let Some((identifier, item)) = download {
+                        return self
+                            .nmdc_download(&mut stream, nick, peer, encoding, identifier, hub, item)
+                            .await;
+                    }
+                    self.serve_nmdc_identified(stream, remote, secure, nick, peer, encoding, hub)
+                        .await?;
+                    return Ok(Vec::new());
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
     }
 
     async fn nmdc_download<S: AsyncRead + AsyncWrite + Unpin>(
@@ -824,17 +1063,11 @@ impl TransferManager {
         enc: &NmdcEncoding,
         identifier: &str,
         hub: &str,
+        download: Option<&QueueItemRecord>,
     ) -> Result<Vec<u8>, CoreError> {
         use dc_proto::NmdcCommand::*;
-        let reference = dc_proto::HubUrl::parse(hub)
-            .ok()
-            .map(|url| format!("Ref={}", url.socket_addr_str()))
-            .unwrap_or_default();
-        stream
-            .write_all(&enc.encode(&format!(
-                "$MyNick {local_nick}|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=FrostDC{reference}|"
-            )))
-            .await?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+        self.nmdc_greeting(stream, local_nick, enc, hub).await?;
         let frame = read_frame(stream, b'|', MAX_HEADER_BYTES).await?;
         if !matches!(NmdcCommand::parse_bytes(&frame, enc), MyNick(nick) if nick == peer) {
             return Err(CoreError::Transfer("Подключился другой участник".into()));
@@ -864,9 +1097,16 @@ impl TransferManager {
                 "Участник не согласовал скачивание NMDC".into(),
             ));
         }
+            Ok::<_, CoreError>(())
+        }).await.map_err(|_| CoreError::Transfer("Участник не завершил рукопожатие NMDC".into()))??;
         stream
             .write_all(format!("$ADCGET file {identifier} 0 -1|").as_bytes())
             .await?;
+        if let Some(item) = download {
+            self.receive_nmdc_file(stream, peer, identifier, hub, item)
+                .await?;
+            return Ok(Vec::new());
+        }
         self.receive_payload(stream, b'|', "$ADCSND", identifier)
             .await
     }
@@ -915,6 +1155,140 @@ impl TransferManager {
         stream.write_all(b"CGET file files.xml.bz2 0 -1\n").await?;
         self.receive_payload(stream, b'\n', "CSND", "files.xml.bz2")
             .await
+    }
+
+    async fn receive_nmdc_file<S: AsyncRead + Unpin>(
+        &self,
+        stream: &mut S,
+        peer: &str,
+        identifier: &str,
+        hub: &str,
+        item: &QueueItemRecord,
+    ) -> Result<(), CoreError> {
+        let header = tokio::time::timeout(
+            Duration::from_secs(20),
+            read_line_delimited(stream, b'|', MAX_HEADER_BYTES),
+        )
+        .await
+        .map_err(|_| CoreError::Transfer("Участник не прислал заголовок файла".into()))??;
+        let mut fields = header.split_ascii_whitespace();
+        if fields.next() != Some("$ADCSND")
+            || fields.next() != Some("file")
+            || fields.next() != Some(identifier)
+            || fields.next() != Some("0")
+        {
+            return Err(CoreError::Transfer(
+                "Участник отклонил запрос файла NMDC".into(),
+            ));
+        }
+        let size = fields
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&size| {
+                size <= i64::MAX as u64
+                    && (item.size == 0 || item.size == size)
+                    && fields.next().is_none()
+            })
+            .ok_or_else(|| {
+                CoreError::Transfer("Некорректный размер или формат ответа NMDC".into())
+            })?;
+        let target = Path::new(&item.target_path);
+        if target.exists() {
+            return Err(CoreError::Transfer("Целевой файл уже существует".into()));
+        }
+        let parent = target
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent).await?;
+        let staged = parent.join(format!(
+            ".frostdc-{}.part",
+            dc_proto::Pid::generate().to_base32()
+        ));
+        struct DownloadGuard<'a> {
+            staged: PathBuf,
+            key: String,
+            manager: &'a TransferManager,
+        }
+        impl Drop for DownloadGuard<'_> {
+            fn drop(&mut self) {
+                self.manager.transfers.write().remove(&self.key);
+                let _ = std::fs::remove_file(&self.staged);
+            }
+        }
+        let guard = DownloadGuard {
+            staged,
+            key: format!("nmdc:{}", item.tth),
+            manager: self,
+        };
+        let mut file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&guard.staged)
+            .await?;
+        self.transfers.write().insert(
+            guard.key.clone(),
+            TransferSnapshot {
+                tth: item.tth.clone(),
+                file_name: item.target_path.clone(),
+                peer_nick: peer.to_owned(),
+                direction: "download".into(),
+                size,
+                done_bytes: 0,
+                speed_bps: 0,
+                segments: 1,
+                flags: "NMDC".into(),
+            },
+        );
+        let result = async {
+            let mut hasher = dc_proto::merkle::TigerTreeHasher::for_file_size(size);
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut done = 0;
+            let started = Instant::now();
+            while done < size {
+                let count = (size - done).min(buffer.len() as u64) as usize;
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    stream.read_exact(&mut buffer[..count]),
+                )
+                .await
+                .map_err(|_| CoreError::Transfer("Передача NMDC остановилась".into()))??;
+                self.dl_limiter.consume(count).await;
+                file.write_all(&buffer[..count]).await?;
+                hasher.update(&buffer[..count]);
+                done += count as u64;
+                if let Some(progress) = self.transfers.write().get_mut(&guard.key) {
+                    progress.done_bytes = done;
+                    progress.speed_bps =
+                        (done as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
+                }
+            }
+            if hasher.finalize().root.to_base32() != item.tth {
+                return Err(CoreError::Transfer(
+                    "Контрольная сумма файла NMDC не совпала".into(),
+                ));
+            }
+            file.sync_all().await?;
+            Ok::<_, CoreError>(())
+        }
+        .await;
+        drop(file);
+        result?;
+        self.storage.finish_queue_download(
+            &guard.staged,
+            item,
+            &FinishedTransfer {
+                id: 0,
+                direction: "download".into(),
+                tth: Some(item.tth.clone()),
+                path: item.target_path.clone(),
+                size,
+                peer_nick: Some(peer.to_owned()),
+                hub_url: Some(hub.to_owned()),
+                finished_at: Utc::now().timestamp(),
+            },
+        )?;
+        Ok(())
     }
 
     async fn receive_payload<S: AsyncRead + Unpin>(

@@ -424,9 +424,55 @@ impl Storage {
     pub fn add_queue_source(&self, src: &QueueSourceRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT OR IGNORE INTO queue_sources(tth, cid, nick, hub_url) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO queue_sources(tth, cid, nick, hub_url) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM queue_items WHERE tth = ?1)",
             params![src.tth, src.cid, src.nick, src.hub_url],
         )?;
+        Ok(())
+    }
+
+    pub fn list_queue_sources(&self, tth: &str) -> Result<Vec<QueueSourceRecord>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT cid, nick, hub_url FROM queue_sources WHERE tth = ?1 ORDER BY nick")?;
+        let rows = stmt.query_map(params![tth], |row| {
+            Ok(QueueSourceRecord {
+                tth: tth.to_owned(),
+                cid: row.get(0)?,
+                nick: row.get(1)?,
+                hub_url: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn finish_queue_download(
+        &self,
+        staged: &std::path::Path,
+        item: &QueueItemRecord,
+        finished: &FinishedTransfer,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let remaining = tx.execute(
+            "DELETE FROM queue_items WHERE tth = ?1 AND target_path = ?2 AND priority > 0",
+            params![item.tth, item.target_path],
+        )?;
+        if remaining == 0 {
+            return Err(StorageError::Io(std::io::Error::other(
+                "Download removed or paused",
+            )));
+        }
+        tx.execute(
+            "INSERT INTO finished_transfers(direction, tth, path, size, peer_nick, hub_url, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![finished.direction, finished.tth, finished.path, finished.size as i64,
+                finished.peer_nick, finished.hub_url, finished.finished_at],
+        )?;
+        std::fs::hard_link(staged, &item.target_path)?;
+        if let Err(error) = tx.commit() {
+            let _ = std::fs::remove_file(&item.target_path);
+            return Err(error.into());
+        }
         Ok(())
     }
 

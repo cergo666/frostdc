@@ -423,7 +423,8 @@ impl NmdcCommand {
         }
         if let Some(rest) = line.strip_prefix("$ConnectToMe ") {
             let mut parts = rest.split_whitespace();
-            if let (Some(nick), Some(addr_port)) = (parts.next(), parts.next()) {
+            if let (Some(nick), Some(addr_port), None) = (parts.next(), parts.next(), parts.next())
+            {
                 let tls = addr_port.ends_with('S');
                 let clean = addr_port.trim_end_matches('S');
                 if let Some((addr, port_s)) = clean.rsplit_once(':') {

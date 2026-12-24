@@ -176,6 +176,31 @@ pub enum EngineEvent {
     },
 }
 
+fn nmdc_queue_source(result: &SearchResultItem) -> Option<dc_storage::QueueSourceRecord> {
+    if result.is_dir
+        || result.nick.is_empty()
+        || result.source_kind != "Hub"
+        || dc_proto::HubUrl::parse(&result.hub_url)
+            .ok()?
+            .protocol
+            .is_adc()
+    {
+        return None;
+    }
+    let tth = result
+        .tth
+        .as_deref()?
+        .parse::<dc_proto::TthValue>()
+        .ok()?
+        .to_base32();
+    Some(dc_storage::QueueSourceRecord {
+        tth,
+        cid: Cid::from_nmdc_nick(&result.nick, &result.hub_url).to_base32(),
+        nick: result.nick.clone(),
+        hub_url: result.hub_url.clone(),
+    })
+}
+
 struct EngineState {
     config: AppConfig,
     favorites: FavoritesFile,
@@ -184,6 +209,7 @@ struct EngineState {
     public_hubs: Vec<PublicHubEntry>,
     search_results: Vec<SearchResultItem>,
     filelists: HashMap<String, DirectoryNode>,
+    filelist_sources: HashMap<String, (String, String)>,
     external_ip: String,
 }
 
@@ -199,6 +225,7 @@ pub struct DcEngineHandle {
     state: Arc<RwLock<EngineState>>,
     hash_progress: Arc<RwLock<HashProgress>>,
     events: broadcast::Sender<EngineEvent>,
+    queue_task: Arc<RwLock<Option<tokio::task::AbortHandle>>>,
 }
 
 pub struct DcEngine {
@@ -261,6 +288,7 @@ impl DcEngine {
                 .unwrap_or_default(),
             search_results: Vec::new(),
             filelists: HashMap::new(),
+            filelist_sources: HashMap::new(),
         }));
 
         let dht_holder = Arc::new(RwLock::new(None));
@@ -275,11 +303,13 @@ impl DcEngine {
             state: state.clone(),
             hash_progress,
             events: events.clone(),
+            queue_task: Default::default(),
         };
 
         // Spawn event aggregator to keep in-memory snapshots updated.
         let mut rx = events.subscribe();
         let st_agg = state.clone();
+        let source_storage = storage.clone();
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -351,6 +381,10 @@ impl DcEngine {
                         }
                     }
                     Ok(EngineEvent::SearchResult(item)) => {
+                        if let Some(source) = nmdc_queue_source(&item) {
+                            let _ = source_storage.add_queue_source(&source);
+                        }
+
                         let mut st = st_agg.write();
                         if st.search_results.len() < 10_000 {
                             st.search_results.push(item);
@@ -455,6 +489,9 @@ impl DcEngine {
                 .await;
         }
 
+        let worker = handle.clone();
+        let task = tokio::spawn(async move { worker.run_nmdc_queue().await });
+        *handle.queue_task.write() = Some(task.abort_handle());
         Ok(Self { handle })
     }
 
@@ -521,6 +558,7 @@ impl DcEngineHandle {
             tx.send(HubCommand::Fetch {
                 nick: nick.into(),
                 identifier,
+                download: None,
                 reply,
             })
             .await
@@ -531,6 +569,93 @@ impl DcEngineHandle {
         })
         .await
         .map_err(|_| CoreError::Transfer("Участник не ответил за 30 секунд".into()))?
+    }
+
+    async fn run_nmdc_queue(&self) {
+        use std::time::{Duration, Instant};
+        let mut retry = HashMap::new();
+        let mut searched = HashMap::new();
+        let mut next_search = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            retry.retain(|_, deadline| *deadline > Instant::now());
+            searched.retain(|_, deadline| *deadline > Instant::now());
+            let Ok(queue) = self.storage.list_queue_items() else {
+                continue;
+            };
+            let hubs: HashMap<_, _> = {
+                let state = self.state.read();
+                state
+                    .hub_txs
+                    .iter()
+                    .filter(|(url, _)| {
+                        state.hubs.get(*url).is_some_and(|hub| hub.connected)
+                            && dc_proto::HubUrl::parse(url).is_ok_and(|url| !url.protocol.is_adc())
+                    })
+                    .map(|(url, tx)| (url.clone(), tx.clone()))
+                    .collect()
+            };
+            if hubs.is_empty() {
+                continue;
+            }
+            for item in queue
+                .into_iter()
+                .filter(|item| item.priority > 0 && !Path::new(&item.target_path).exists())
+            {
+                let sources = self
+                    .storage
+                    .list_queue_sources(&item.tth)
+                    .unwrap_or_default();
+                if let Some(source) = sources.into_iter().find(|source| {
+                    hubs.contains_key(&source.hub_url)
+                        && !retry.contains_key(&(
+                            item.tth.clone(),
+                            source.hub_url.clone(),
+                            source.nick.clone(),
+                        ))
+                }) {
+                    let identifier = format!("TTH/{}", item.tth);
+                    let key = (
+                        item.tth.clone(),
+                        source.hub_url.clone(),
+                        source.nick.clone(),
+                    );
+                    let (reply, result) = tokio::sync::oneshot::channel();
+                    let tx = &hubs[&source.hub_url];
+                    let scheduled = tx.try_send(HubCommand::Fetch {
+                        nick: source.nick,
+                        identifier,
+                        download: Some(item),
+                        reply,
+                    });
+                    if scheduled.is_ok() {
+                        match result.await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => {
+                                let _ = self.events.send(EngineEvent::HubDiagnostic {
+                                    hub_url: source.hub_url,
+                                    message: error.to_string(),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    retry.insert(key, Instant::now() + Duration::from_secs(90));
+                    break;
+                }
+                if next_search <= Instant::now() && !searched.contains_key(&item.tth) {
+                    for tx in hubs.values() {
+                        let _ = tx.try_send(HubCommand::Search {
+                            text: String::new(),
+                            tth: Some(item.tth.clone()),
+                            token: String::new(),
+                        });
+                    }
+                    next_search = Instant::now() + Duration::from_secs(8);
+                    searched.insert(item.tth, Instant::now() + Duration::from_secs(120));
+                }
+            }
+        }
     }
 
     pub async fn fetch_peer_filelist(&self, hub: &str, nick: &str) -> Result<String, CoreError> {
@@ -549,7 +674,11 @@ impl DcEngineHandle {
         })
         .await
         .map_err(|e| CoreError::Transfer(e.to_string()))??;
-        self.state.write().filelists.insert(label.clone(), tree);
+        let mut state = self.state.write();
+        state.filelists.insert(label.clone(), tree);
+        state
+            .filelist_sources
+            .insert(label.clone(), (hub.to_owned(), nick.to_owned()));
         Ok(label)
     }
 
@@ -571,7 +700,11 @@ impl DcEngineHandle {
             })
             .await;
             if let Ok(Ok(tree)) = cached {
-                self.state.write().filelists.insert(label.clone(), tree);
+                let mut state = self.state.write();
+                state.filelists.insert(label.clone(), tree);
+                state
+                    .filelist_sources
+                    .insert(label.clone(), (hub.to_owned(), nick.to_owned()));
                 return Ok(label);
             }
         }
@@ -968,7 +1101,7 @@ impl DcEngineHandle {
         let temp_path =
             Path::new(&self.state.read().config.incomplete_dir).join(format!("{tth}.dctmp"));
         self.storage.insert_queue_item(&QueueItemRecord {
-            tth,
+            tth: tth.clone(),
             target_path: target_path.to_string_lossy().into_owned(),
             temp_path: temp_path.to_string_lossy().into_owned(),
             size,
@@ -976,6 +1109,44 @@ impl DcEngineHandle {
             added_at: Utc::now().timestamp(),
             completed_segments: Vec::new(),
         })?;
+        let sources: Vec<_> = self
+            .state
+            .read()
+            .search_results
+            .iter()
+            .filter(|result| result.tth.as_deref() == Some(tth.as_str()))
+            .filter_map(nmdc_queue_source)
+            .collect();
+        for source in sources {
+            self.storage.add_queue_source(&source)?;
+        }
+        Ok(())
+    }
+
+    pub fn queue_filelist_entry(
+        &self,
+        list: &str,
+        tth: &str,
+        name: &str,
+        size: u64,
+        directory: Option<&Path>,
+    ) -> Result<(), CoreError> {
+        if let Some(directory) = directory {
+            self.add_queue_item_in(tth, name, size, directory)?;
+        } else {
+            self.add_queue_item(tth, name, size)?;
+        }
+        let source = self.state.read().filelist_sources.get(list).cloned();
+        if let Some((hub_url, nick)) = source {
+            let tth = tth.parse::<dc_proto::TthValue>()?.to_base32();
+            self.storage
+                .add_queue_source(&dc_storage::QueueSourceRecord {
+                    tth,
+                    cid: Cid::from_nmdc_nick(&nick, &hub_url).to_base32(),
+                    nick,
+                    hub_url,
+                })?;
+        }
         Ok(())
     }
 
@@ -1190,6 +1361,9 @@ impl DcEngineHandle {
     }
 
     pub async fn shutdown(&self) {
+        if let Some(task) = self.queue_task.write().take() {
+            task.abort();
+        }
         let txs: Vec<mpsc::Sender<HubCommand>> = self
             .state
             .write()

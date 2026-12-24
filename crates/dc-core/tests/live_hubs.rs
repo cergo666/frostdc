@@ -28,6 +28,16 @@ async fn public_login() {
     let mut config = AppConfig::default();
     config.nick = format!("FrostDC-{}", std::process::id());
     config.description = "FrostDC".into();
+    config.download_dir = folder
+        .path()
+        .join("download")
+        .to_string_lossy()
+        .into_owned();
+    config.incomplete_dir = folder
+        .path()
+        .join("incomplete")
+        .to_string_lossy()
+        .into_owned();
     config.enable_dht = false;
     config.auto_update_geoip = false;
     config.save(&paths.config_file).unwrap();
@@ -127,6 +137,81 @@ async fn public_login() {
             .collect::<Vec<_>>();
         for probe in probes {
             probe.await.unwrap();
+        }
+    }
+    if std::env::var_os("FROSTDC_LIVE_DOWNLOADS").is_some() {
+        for hub in snapshot.hubs.iter().filter(|hub| hub.connected) {
+            handle
+                .search_on_hub(
+                    dc_core::SearchQuery {
+                        text: "ubuntu".into(),
+                        ..Default::default()
+                    },
+                    Some(&hub.url),
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let results = handle.snapshot().search_results;
+        for hub in snapshot.hubs.iter().filter(|hub| hub.connected) {
+            let mut candidates: Vec<_> = results
+                .iter()
+                .filter(|result| {
+                    let name = result.file_name.to_ascii_lowercase();
+                    result.hub_url == hub.url
+                        && !result.is_dir
+                        && result.size > 0
+                        && result.size <= 1024 * 1024
+                        && result.tth.is_some()
+                        && (name == "sha256sums"
+                            || name == "sha256sums.txt"
+                            || (name.starts_with("ubuntu-") && name.ends_with(".iso.torrent")))
+                })
+                .collect();
+            candidates.sort_by_key(|result| (result.free_slots == 0, result.size));
+            let mut attempted = std::collections::HashSet::new();
+            for candidate in candidates {
+                let hash = candidate.tth.as_deref().unwrap();
+                if !attempted.insert(hash) {
+                    continue;
+                }
+                let name = format!("{hash}.fixture");
+                handle.add_queue_item(hash, &name, candidate.size).unwrap();
+                let file = folder.path().join("download").join(name);
+                let completed = tokio::time::timeout(Duration::from_secs(40), async {
+                    loop {
+                        if file.exists()
+                            && handle.finished_transfers(10).iter().any(|entry| {
+                                entry.tth.as_deref() == Some(hash)
+                                    && entry.hub_url.as_deref() == Some(hub.url.as_str())
+                            })
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                if completed {
+                    println!("{} | очередь: файл получен, TTH проверен", hub.url);
+                    break;
+                }
+                let _ = handle.remove_queue_item(hash);
+                println!(
+                    "{} | очередь: контрольный файл не получен ({} байт, {} свободных слотов)",
+                    hub.url, candidate.size, candidate.free_slots
+                );
+                if attempted.len() >= 2 {
+                    break;
+                }
+            }
+            if attempted.is_empty() {
+                println!(
+                    "{} | очередь: не найден небольшой контрольный файл Ubuntu",
+                    hub.url
+                );
+            }
         }
     }
     handle.shutdown().await;

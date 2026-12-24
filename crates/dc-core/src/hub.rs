@@ -40,6 +40,7 @@ pub enum HubCommand {
     Fetch {
         nick: String,
         identifier: String,
+        download: Option<dc_storage::QueueItemRecord>,
         reply: oneshot::Sender<Result<Vec<u8>, CoreError>>,
     },
     RunUserCommand {
@@ -127,10 +128,21 @@ async fn run_hub_loop(
             connected: false,
         });
 
-        let connect_res = tokio::time::timeout(
-            Duration::from_secs(12),
-            TcpStream::connect(hub_url.socket_addr_str()),
-        )
+        let connect_res = tokio::time::timeout(Duration::from_secs(12), async {
+            if hub_url.protocol.is_adc() {
+                return TcpStream::connect(hub_url.socket_addr_str()).await;
+            }
+            let mut last = std::io::Error::other("У хаба нет подходящего адреса");
+            for address in tokio::net::lookup_host(hub_url.socket_addr_str()).await? {
+                let socket = crate::nmdc_nat::socket(address.is_ipv6())?;
+                match tokio::time::timeout(Duration::from_secs(5), socket.connect(address)).await {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(error)) => last = error,
+                    Err(error) => last = std::io::Error::new(std::io::ErrorKind::TimedOut, error),
+                }
+            }
+            Err(last)
+        })
         .await;
 
         let tcp = match connect_res {
@@ -161,6 +173,7 @@ async fn run_hub_loop(
             }
         };
 
+        let local_addr = tcp.local_addr().ok();
         let should_stop = if hub_url.protocol.is_tls() {
             let connector = match tls.connector(hub_url.keyprint.clone()) {
                 Ok(c) => c,
@@ -188,8 +201,8 @@ async fn run_hub_loop(
                         .await
                     } else {
                         run_nmdc_session(
-                            tls_stream, &cfg, &hub_url, &geoip, &storage, &indexer, &events,
-                            &mut rx,
+                            tls_stream, local_addr, &cfg, &hub_url, &geoip, &storage, &indexer,
+                            &events, &mut rx,
                         )
                         .await
                     }
@@ -211,7 +224,7 @@ async fn run_hub_loop(
             run_adc_session(tcp, &cfg, &geoip, &storage, &events, &on_dht_peer, &mut rx).await
         } else {
             run_nmdc_session(
-                tcp, &cfg, &hub_url, &geoip, &storage, &indexer, &events, &mut rx,
+                tcp, local_addr, &cfg, &hub_url, &geoip, &storage, &indexer, &events, &mut rx,
             )
             .await
         };
@@ -338,6 +351,7 @@ type PeerReply = oneshot::Sender<Result<Vec<u8>, CoreError>>;
 struct PeerRequest {
     nick: String,
     identifier: String,
+    download: Option<dc_storage::QueueItemRecord>,
     reply: PeerReply,
     deadline: Instant,
 }
@@ -365,10 +379,18 @@ fn report_hub_command(
     });
 }
 
-fn nmdc_myinfo(cfg: &HubConfig, active: bool) -> String {
+struct NatRound {
+    nick: String,
+    response: bool,
+    start_at: Instant,
+    candidates: Vec<(SocketAddr, SocketAddr, bool)>,
+}
+
+fn nmdc_myinfo(cfg: &HubConfig, active: bool, nat: bool) -> String {
     let mode = if active { 'A' } else { 'P' };
+    let flag = if nat { '\x31' } else { '\x11' };
     format!(
-        "$MyINFO $ALL {} {}<FrostDC V:{},M:{mode},H:1/0/0,S:{}>$ $100\x11${}${}$|",
+        "$MyINFO $ALL {} {}<FrostDC V:{},M:{mode},H:1/0/0,S:{}>$ $100{flag}${}${}$|",
         cfg.nick,
         dc_proto::escape_nmdc(&cfg.description),
         env!("CARGO_PKG_VERSION"),
@@ -438,6 +460,7 @@ impl NmdcSearchRules {
 
 async fn run_nmdc_session<S>(
     mut stream: S,
+    local_addr: Option<SocketAddr>,
     cfg: &HubConfig,
     connected_url: &HubUrl,
     geoip: &GeoIpService,
@@ -464,9 +487,54 @@ where
     let mut avatar_supported = false;
     let mut tls_supported = false;
     let mut peer_tls = std::collections::HashSet::new();
+    let mut nat_peers = std::collections::HashSet::new();
+    let mut nat_ip6 = false;
+    let mut proved_v6 = None;
+    let mut proof_started = false;
+    let (proof_tx, mut proof_rx) = mpsc::channel(1);
+    let mut offer: Option<(String, Instant, bool)> = None;
+    let mut round: Option<NatRound> = None;
     let mut request: Option<PeerRequest> = None;
+    let mut timeouts = tokio::time::interval(Duration::from_millis(100));
+    timeouts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            Some(address) = proof_rx.recv() => { proved_v6 = Some(address); }
+            _ = timeouts.tick() => {
+                if round.as_ref().is_some_and(|round| round.start_at <= Instant::now()) {
+                    if let Some(round) = round.take() {
+                        let downloading = if round.response { None } else {
+                            request.take().filter(|req| req.nick == round.nick && !req.reply.is_closed())
+                        };
+                        if round.response || downloading.is_some() {
+                            if round.response { offer = None; }
+                            let (manager, nick, hub, encoding, events) = (cfg.transfers.clone(), cfg.nick.clone(), cfg.url.clone(), enc.clone(), events.clone());
+                            tokio::spawn(async move {
+                                if let Some(mut req) = downloading {
+                                    tokio::select! {
+                                        _ = req.reply.closed() => {}
+                                        result = tokio::time::timeout(Duration::from_secs(24 * 3600),
+                                            manager.nmdc_nat_transfer(round.candidates, false, &nick, &round.nick, &encoding, &hub, Some((&req.identifier, req.download.as_ref())))) => {
+                                            let _ = req.reply.send(result.unwrap_or_else(|_| Err(request_error("Истекло время передачи NMDC NAT"))));
+                                        }
+                                    }
+                                } else {
+                                    let result = tokio::time::timeout(Duration::from_secs(300),
+                                        manager.nmdc_nat_transfer(round.candidates, true, &nick, &round.nick, &encoding, &hub, None)).await;
+                                    if let Ok(Err(error)) = result {
+                                        let _ = events.send(EngineEvent::HubDiagnostic { hub_url: hub, message: error.to_string() });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                if request.as_ref().is_some_and(|req| req.reply.is_closed() || req.deadline <= Instant::now()) {
+                    if let Some(req) = request.take() {
+                        let _ = req.reply.send(Err(request_error("Хаб не передал адрес участника NMDC")));
+                    }
+                }
+            }
             Some(cmd) = rx.recv() => {
                 match cmd {
                     HubCommand::Disconnect => return true,
@@ -487,7 +555,7 @@ where
                         let _ = reply.send(response);
                         if disconnected { return false; }
                     }
-                    HubCommand::Fetch { nick, identifier, reply } => {
+                    HubCommand::Fetch { nick, identifier, download, reply } => {
                         if request.as_ref().is_some_and(|r| r.deadline > Instant::now() && !r.reply.is_closed()) {
                             let _ = reply.send(Err(request_error("Уже запрошено подключение к участнику этого хаба")));
                             continue;
@@ -502,7 +570,7 @@ where
                         if let Some(addr) = endpoint {
                             let ip = users.get(&nick).and_then(|u| u.ip.parse().ok());
                             if !advertised_active {
-                                if stream.write_all(&enc.encode(&nmdc_myinfo(cfg, true))).await.is_err() { return false; }
+                                if stream.write_all(&enc.encode(&nmdc_myinfo(cfg, true, local_addr.is_some()))).await.is_err() { return false; }
                                 advertised_active = true;
                             }
                             match cfg.transfers.expect_nmdc(ip, secure) {
@@ -518,7 +586,7 @@ where
                                     tokio::spawn(async move {
                                         tokio::select! {
                                             _ = reply.closed() => {}
-                                            result = manager.fetch_nmdc_incoming(receiver, secure, &local, &nick, &encoding, &identifier, &hub) => { let _ = reply.send(result); }
+                                            result = manager.fetch_nmdc_incoming(receiver, secure, &local, &nick, &encoding, &identifier, &hub, download.as_ref()) => { let _ = reply.send(result); }
                                         }
                                     });
                                 }
@@ -526,14 +594,14 @@ where
                             }
                             continue;
                         }
-                        if peer_active == Some(false) {
+                        if peer_active == Some(false) && (local_addr.is_none() || !nat_peers.contains(&nick)) {
                             let _ = reply.send(Err(request_error("Оба участника в пассивном режиме NMDC. Нужен доступный входящий порт")));
                             continue;
                         }
                         report_hub_command(events, &cfg.url, true, "$RevConnectToMe");
                         let line = format!("$RevConnectToMe {} {nick}|", cfg.nick);
                         if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
-                        request = Some(PeerRequest { nick, identifier, reply, deadline: Instant::now() + Duration::from_secs(30) });
+                        request = Some(PeerRequest { nick, identifier, download, reply, deadline: Instant::now() + Duration::from_secs(30) });
                     }
                     HubCommand::Say(text) => {
                         let line = format!("<{}> {}|", cfg.nick, dc_proto::escape_nmdc(&text));
@@ -610,7 +678,7 @@ where
                     match NmdcCommand::parse_bytes(frame, &frame_encoding) {
                         NmdcCommand::Lock { lock, .. } => {
                             if is_extended_lock(&lock) {
-                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL SearchRule|").await;
+                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL SearchRule NATIP6|").await;
                             }
                             let key = lock_to_key(&lock);
                             let mut key_cmd = b"$Key ".to_vec();
@@ -626,6 +694,8 @@ where
                         NmdcCommand::Supports(features) => {
                             avatar_supported |= features.iter().any(|feature| feature == "Avatar");
                             tls_supported |= features.iter().any(|feature| feature == "TLS");
+                            nat_ip6 |= features.iter().any(|feature| feature == "NATIP6");
+                            tls_supported |= nat_ip6;
                             let _ = events.send(EngineEvent::NmdcFeatures { hub_url: cfg.url.clone(), avatar: avatar_supported, tls: tls_supported });
                             if cfg.encoding.eq_ignore_ascii_case("auto") && features.iter().any(|f| f.eq_ignore_ascii_case("UTF8")) {
                                 enc = NmdcEncoding::utf8();
@@ -640,13 +710,118 @@ where
                             if nick == cfg.nick {
                                 let _ = stream.write_all(b"$Version 1,0091|").await;
                                 advertised_active = cfg.transfers.nmdc_endpoint(false).is_some() || cfg.transfers.nmdc_endpoint(true).is_some();
-                                let myinfo = format!("{}$GetNickList|", nmdc_myinfo(cfg, advertised_active));
+                                let myinfo = format!("{}$GetNickList|", nmdc_myinfo(cfg, advertised_active, local_addr.is_some()));
                                 if stream.write_all(&enc.encode(&myinfo)).await.is_err() { return false; }
                                 let _ = events.send(EngineEvent::HubStatus {
                                     hub_url: cfg.url.clone(),
                                     status: "Connected (NMDC)".into(),
                                     connected: true,
                                 });
+                            }
+                        }
+                        NmdcCommand::RevConnectToMe { from, to } if to == cfg.nick => {
+                            if from != cfg.nick && users.contains_key(&from) && !from.contains([' ', '|', '$']) {
+                                let secure = tls_supported && peer_tls.contains(&from);
+                                if let Some(address) = cfg.transfers.nmdc_endpoint(secure) {
+                                    let ip = users.get(&from).and_then(|u| u.ip.parse().ok());
+                                    if let Ok(receiver) = cfg.transfers.expect_nmdc(ip, secure) {
+                                        let suffix = if secure { "S" } else { "" };
+                                        let line = format!("$ConnectToMe {from} {address}{suffix}|");
+                                        if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                                        let (manager, nick, encoding, hub) = (cfg.transfers.clone(), cfg.nick.clone(), enc.clone(), cfg.url.clone());
+                                        tokio::spawn(async move {
+                                            let _ = tokio::time::timeout(Duration::from_secs(300),
+                                                manager.serve_nmdc_incoming(receiver, secure, &nick, &from, &encoding, &hub)).await;
+                                        });
+                                    }
+                                } else if nat_peers.contains(&from) && offer.as_ref().is_none_or(|(_, deadline, _)| *deadline <= Instant::now()) {
+                                    if let Some(local) = local_addr {
+                                        let suffix = if secure { "NS" } else { "N" };
+                                        let line = format!("$ConnectToMe {from} {local}{suffix} {}|", cfg.nick);
+                                        if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                                        offer = Some((from, Instant::now() + Duration::from_secs(15), secure));
+                                    }
+                                }
+                            }
+                        }
+                        NmdcCommand::Raw(ref line) if line.starts_with("$ConnectToMe ") => {
+                            match crate::nmdc_nat::parse(line) {
+                                Some(crate::nmdc_nat::Frame::Proof { target, address, token })
+                                    if target == cfg.nick && nat_ip6 && !proof_started
+                                    && peer_address(&address.ip().to_string(), address.port(), cfg.allow_private_peers).is_some() =>
+                                {
+                                    if let Some(local) = local_addr {
+                                        proof_started = true;
+                                        let token = token.to_owned();
+                                        let tx = proof_tx.clone();
+                                        let events = events.clone();
+                                        let hub_url = cfg.url.clone();
+                                        tokio::spawn(async move {
+                                            let result = async {
+                                                let socket = crate::nmdc_nat::socket(true)?;
+                                                let bind = if local.is_ipv6() {
+                                                    local
+                                                } else {
+                                                    let route = UdpSocket::bind("[::]:0").await?;
+                                                    route.connect(address).await?;
+                                                    let mut routed = route.local_addr()?;
+                                                    routed.set_port(local.port());
+                                                    routed
+                                                };
+                                                socket.bind(bind)?;
+                                                let mut tcp = socket.connect(address).await?;
+                                                let local = tcp.local_addr()?;
+                                                tcp.write_all(format!("$MyNick {token}|").as_bytes()).await?;
+                                                Ok::<_, std::io::Error>(local)
+                                            };
+                                            match tokio::time::timeout(Duration::from_secs(8), result).await {
+                                                Ok(Ok(local)) => { let _ = tx.send(local).await; }
+                                                failure => {
+                                                    let message = match failure {
+                                                        Ok(Err(error)) => format!("NATIP6: подтверждение IPv6 не удалось ({error})"),
+                                                        _ => "NATIP6: время подтверждения IPv6 истекло".to_owned(),
+                                                    };
+                                                    let _ = events.send(EngineEvent::HubDiagnostic { hub_url, message });
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                Some(crate::nmdc_nat::Frame::Connect { target, address, sender, secure, response })
+                                    if target == cfg.nick && (!secure || tls_supported)
+                                    && peer_address(&address.ip().to_string(), address.port(), cfg.allow_private_peers).is_some() =>
+                                {
+                                    let local = if address.is_ipv6() {
+                                        if nat_ip6 && secure { proved_v6 } else { None }
+                                    } else { local_addr.filter(|local| local.is_ipv4()) };
+                                    let Some(local) = local else { continue; };
+                                    let expected = if response {
+                                        offer.as_ref().filter(|(nick, deadline, offered_tls)| {
+                                            *deadline > Instant::now() && *offered_tls == secure
+                                            && sender.is_none_or(|sender| sender == nick) && (!address.is_ipv6() || sender.is_some())
+                                        }).map(|(nick, _, _)| nick.as_str())
+                                    } else {
+                                        request.as_ref().filter(|req| !req.reply.is_closed() && req.deadline > Instant::now() && Some(req.nick.as_str()) == sender)
+                                            .map(|req| req.nick.as_str())
+                                    };
+                                    let Some(expected) = expected else { continue; };
+                                    if round.as_ref().is_none_or(|round| round.nick != expected || round.response != response) {
+                                        if round.is_some() { continue; }
+                                        if !response {
+                                            let advertised = local_addr.unwrap_or(local);
+                                            let suffix = if secure { "RS" } else { "R" };
+                                            let line = format!("$ConnectToMe {expected} {advertised}{suffix}|");
+                                            if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                                        }
+                                        round = Some(NatRound { nick: expected.to_owned(), response,
+                                            start_at: Instant::now() + Duration::from_millis(400), candidates: Vec::new() });
+                                    }
+                                    if let Some(round) = &mut round {
+                                        let candidate = (local, address, secure);
+                                        if round.candidates.len() < 4 && !round.candidates.contains(&candidate) { round.candidates.push(candidate); }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         NmdcCommand::ConnectToMe { nick, address, port, tls } if nick == cfg.nick => {
@@ -659,9 +834,21 @@ where
                                     tokio::spawn(async move {
                                         tokio::select! {
                                             _ = r.reply.closed() => {}
-                                            result = manager.fetch_nmdc(addr, tls, &local_nick, &r.nick, &encoding, &r.identifier, &hub) => { let _ = r.reply.send(result); }
+                                            result = manager.fetch_nmdc(addr, tls, &local_nick, &r.nick, &encoding, &r.identifier, &hub, r.download.as_ref()) => { let _ = r.reply.send(result); }
                                         }
                                     });
+                                } else {
+                                    let mut matches = users.values().filter(|user| {
+                                        !user.is_bot && user.nick != cfg.nick && user.ip.parse::<IpAddr>().ok()
+                                            .is_some_and(|ip| ip.to_canonical() == addr.ip().to_canonical())
+                                    });
+                                    if let (Some(peer), None) = (matches.next(), matches.next()) {
+                                        let (manager, nick, peer, encoding, hub) = (cfg.transfers.clone(), cfg.nick.clone(), peer.nick.clone(), enc.clone(), cfg.url.clone());
+                                        tokio::spawn(async move {
+                                            let _ = tokio::time::timeout(Duration::from_secs(300),
+                                                manager.serve_nmdc_outgoing(addr, tls, &nick, &peer, &encoding, &hub)).await;
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -769,6 +956,7 @@ where
                             changed = true;
                         }
                         NmdcCommand::MyInfo(info) => {
+                            if info.flag & 0x20 != 0 { nat_peers.insert(info.nick.clone()); } else { nat_peers.remove(&info.nick); }
                             if info.flag & 0x10 != 0 { peer_tls.insert(info.nick.clone()); }
                             else { peer_tls.remove(&info.nick); }
                             let cid = Cid::from_nmdc_nick(&info.nick, &cfg.url).to_base32();
@@ -805,6 +993,7 @@ where
                         }
                         NmdcCommand::Quit(nick) => {
                             peer_tls.remove(&nick);
+                            nat_peers.remove(&nick);
                             operators.remove(&nick);
                             bots.remove(&nick);
                             users.remove(&nick);
@@ -938,7 +1127,11 @@ where
                         let _ = reply.send(response);
                         if disconnected { return false; }
                     }
-                    HubCommand::Fetch { nick, identifier, reply } => {
+                    HubCommand::Fetch { nick, identifier, download, reply } => {
+                        if download.is_some() {
+                            let _ = reply.send(Err(request_error("Эта загрузка требует NMDC")));
+                            continue;
+                        }
                         let Some((from, (to, peer))) = my_sid.as_ref().zip(users.iter().find(|(_, u)| u.nick == nick && u.nick != cfg.nick)) else {
                             let _ = reply.send(Err(request_error("Участник недоступен")));
                             continue;
@@ -958,7 +1151,7 @@ where
                         rcm.add_param(if keyprint.is_some() { "ADCS/0.10" } else { "ADC/1.0" });
                         rcm.add_param(&token);
                         if stream.write_all(rcm.to_wire().as_bytes()).await.is_err() { return false; }
-                        requests.insert(token, (PeerRequest { nick, identifier, reply, deadline: Instant::now() + Duration::from_secs(30) }, keyprint));
+                        requests.insert(token, (PeerRequest { nick, identifier, download, reply, deadline: Instant::now() + Duration::from_secs(30) }, keyprint));
                     }
                     HubCommand::Say(text) => {
                         if let Some(ref sid) = my_sid {
