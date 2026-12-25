@@ -32,6 +32,24 @@ pub enum HubCommand {
         target: String,
         message: String,
     },
+    OpenPrivateChannel {
+        target: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    VerifyFdcxRelay {
+        nick: String,
+        expected: crate::FdcxWallet,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    FetchCcpmAttachment {
+        target: String,
+        hash: String,
+        reply: oneshot::Sender<Result<Vec<u8>, CoreError>>,
+    },
+    ReportFdcxTip {
+        txid: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     Search {
         text: String,
         tth: Option<String>,
@@ -40,7 +58,7 @@ pub enum HubCommand {
     Fetch {
         nick: String,
         identifier: String,
-        download: Option<dc_storage::QueueItemRecord>,
+        download: Option<crate::transfer::NmdcDownload>,
         reply: oneshot::Sender<Result<Vec<u8>, CoreError>>,
     },
     RunUserCommand {
@@ -71,6 +89,8 @@ pub struct HubConfig {
     pub pid: Pid,
     pub max_line_bytes: usize,
     pub allow_private_peers: bool,
+    pub ip64: bool,
+    pub fdcx_relay: Option<HubUrl>,
 }
 
 pub fn spawn_hub(
@@ -264,6 +284,11 @@ async fn run_hub_loop(
             .await
         };
 
+        cfg.transfers.fdcx_hub(&cfg.url, false);
+        let _ = events.send(EngineEvent::FdcxHubWallet {
+            hub_url: cfg.url.clone(),
+            wallet: None,
+        });
         if let Some(alternates) = routing.alternates.take() {
             announced = alternates
                 .into_iter()
@@ -407,7 +432,7 @@ type PeerReply = oneshot::Sender<Result<Vec<u8>, CoreError>>;
 struct PeerRequest {
     nick: String,
     identifier: String,
-    download: Option<dc_storage::QueueItemRecord>,
+    download: Option<crate::transfer::NmdcDownload>,
     reply: PeerReply,
     deadline: Instant,
 }
@@ -455,8 +480,29 @@ struct NatRound {
     candidates: Vec<(SocketAddr, SocketAddr, bool)>,
 }
 
-fn nmdc_myinfo(cfg: &HubConfig, active: bool, nat: bool) -> String {
-    let mode = if active { 'A' } else { 'P' };
+fn nmdc_myinfo(cfg: &HubConfig, active: bool, nat: bool, ip64: bool, ipv4: bool) -> String {
+    let mode_for = |v6| {
+        if cfg.transfers.nmdc_endpoint(false, v6).is_some()
+            || cfg.transfers.nmdc_endpoint(true, v6).is_some()
+        {
+            'A'
+        } else {
+            'P'
+        }
+    };
+    let mode = if ip64 {
+        format!(
+            "{}{}",
+            if ipv4 { mode_for(false) } else { 'N' },
+            mode_for(true)
+        )
+    } else {
+        if active {
+            "A".to_owned()
+        } else {
+            "P".to_owned()
+        }
+    };
     let flag = if nat { '\x31' } else { '\x11' };
     format!(
         "$MyINFO $ALL {} {}<FrostDC V:{},M:{mode},H:1/0/0,S:{}>$ $100{flag}${}${}$|",
@@ -540,6 +586,82 @@ impl NmdcSearchRules {
     }
 }
 
+fn start_ccpm(
+    cfg: &HubConfig,
+    enc: &NmdcEncoding,
+    nick: &str,
+    route: crate::nmdc_ccpm::Transport,
+    events: &broadcast::Sender<EngineEvent>,
+    updates: &mpsc::Sender<crate::nmdc_ccpm::Update>,
+    id: u64,
+) -> crate::nmdc_ccpm::Channel {
+    crate::nmdc_ccpm::spawn(
+        crate::nmdc_ccpm::Context {
+            tls: cfg.transfers.tls_material(),
+            nick: cfg.nick.clone(),
+            peer: nick.into(),
+            hub: cfg.url.clone(),
+            encoding: enc.clone(),
+            events: events.clone(),
+            transfers: cfg.transfers.clone(),
+        },
+        route,
+        id,
+        updates.clone(),
+    )
+}
+
+fn valid_ccpm_peer(cfg: &HubConfig, users: &HashMap<String, OnlineUser>, nick: &str) -> bool {
+    nick != cfg.nick
+        && !nick.contains([' ', '|', '$'])
+        && users
+            .get(nick)
+            .is_some_and(|user| !user.is_bot && user.peer_tls)
+}
+
+fn ccpm_connect_frame(line: &str) -> Option<(&str, SocketAddr, &str, Option<char>)> {
+    let mut fields = line.strip_prefix("$ConnectToMe ")?.split_ascii_whitespace();
+    let target = fields.next()?;
+    let endpoint = fields.next()?.strip_suffix("PS")?;
+    let nick = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    for role in ['N', 'R'] {
+        if let Some(address) = endpoint.strip_suffix(role) {
+            return Some((target, address.parse().ok()?, nick, Some(role)));
+        }
+    }
+    Some((target, endpoint.parse().ok()?, nick, None))
+}
+
+async fn send_nmdc_private<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    cfg: &HubConfig,
+    enc: &NmdcEncoding,
+    events: &broadcast::Sender<EngineEvent>,
+    target: String,
+    message: String,
+) -> std::io::Result<()> {
+    let line = format!(
+        "$To: {target} From: {} $<{}> {}|",
+        cfg.nick,
+        cfg.nick,
+        dc_proto::escape_nmdc(&message)
+    );
+    stream.write_all(&enc.encode(&line)).await?;
+    let _ = events.send(EngineEvent::Chat(ChatMessage {
+        hub_url: cfg.url.clone(),
+        from: cfg.nick.clone(),
+        to: Some(target),
+        text: message,
+        timestamp: Utc::now().timestamp(),
+        is_pm: true,
+        outgoing: true,
+    }));
+    Ok(())
+}
+
 async fn run_nmdc_session<S>(
     mut stream: S,
     local_addr: Option<SocketAddr>,
@@ -581,6 +703,25 @@ where
     let mut peer_tls = std::collections::HashSet::new();
     let mut nat_peers = std::collections::HashSet::new();
     let mut nat_ip6 = false;
+    use crate::nmdc_ccpm::{
+        Channel as PrivateChannel, Transport as PrivateTransport, Update as PrivateUpdate,
+        Waiting as PrivateWaiting,
+    };
+    let relay_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut fdcx_supported = false;
+    let mut fdcx_hub_wallet: Option<crate::FdcxHubWallet> = None;
+    let mut fdcx_hub_name: Vec<u8> = Vec::new();
+    let mut reported_tips = std::collections::BTreeSet::new();
+    let mut fdcx_announced = String::new();
+    let mut ccpm_supported = false;
+    let mut ccpm_waiting = HashMap::<String, PrivateWaiting>::new();
+    let mut ccpm_channels = HashMap::<String, PrivateChannel>::new();
+    let mut ccpm_id: u64 = 0;
+    let (ccpm_updates, mut ccpm_rx) = mpsc::channel(128);
+    let mut ip64 = false;
+    let hub_is_v6 = remote_addr.is_some_and(|address| address.ip().to_canonical().is_ipv6());
+    let mut ipv4_available = !hub_is_v6;
+    let mut sent_ipv4_probe = false;
     let mut failover_supported = false;
     let mut port_test_supported = false;
     let mut last_port_test: Option<Instant> = None;
@@ -595,16 +736,62 @@ where
     loop {
         tokio::select! {
             Some(address) = proof_rx.recv() => { proved_v6 = Some(address); }
+            Some(update) = ccpm_rx.recv() => {
+                match update {
+                    PrivateUpdate::Ready(nick, id) => {
+                        if let Some(channel) = ccpm_channels.get_mut(&nick).filter(|channel| channel.id == id) {
+                            channel.ready = true;
+                            if let Some(waiting) = ccpm_waiting.remove(&nick) {
+                                for message in waiting.messages { let _ = channel.sender.try_send(crate::nmdc_ccpm::Command::Message(message)); }
+                            }
+                            let _ = events.send(EngineEvent::HubDiagnostic {
+                                hub_url: cfg.url.clone(), message: format!("CCPM · прямой чат с {nick} открыт"),
+                            });
+                        }
+                    }
+                    PrivateUpdate::Ended(nick, id) => {
+                        if ccpm_channels.get(&nick).is_some_and(|channel| channel.id == id) {
+                            ccpm_channels.remove(&nick);
+                            if let Some(waiting) = ccpm_waiting.get_mut(&nick) { waiting.until = Instant::now(); }
+                        }
+                    }
+                }
+            }
             _ = timeouts.tick() => {
+                let expired = ccpm_waiting.iter().filter(|(_, pending)| pending.until <= Instant::now())
+                    .map(|(nick, _)| nick.clone()).collect::<Vec<_>>();
+                for nick in expired {
+                    if ccpm_channels.get(&nick).is_some_and(|channel| !channel.ready) { ccpm_channels.remove(&nick); }
+                    if let Some(waiting) = ccpm_waiting.remove(&nick) {
+                        let _ = events.send(EngineEvent::HubDiagnostic {
+                            hub_url: cfg.url.clone(), message: format!("CCPM · прямой чат с {nick} недоступен, используется хаб"),
+                        });
+                        for message in waiting.messages {
+                            if send_nmdc_private(&mut stream, cfg, &enc, events, nick.clone(), message).await.is_err() { return false; }
+                        }
+                    }
+                }
+
                 if !sent_nick && identify_at.is_some_and(|deadline| deadline <= Instant::now()) {
-                    advertised_active = cfg.transfers.nmdc_endpoint(false).is_some() || cfg.transfers.nmdc_endpoint(true).is_some();
+                    advertised_active = cfg.transfers.nmdc_endpoint(false, ip64 && hub_is_v6).is_some() || cfg.transfers.nmdc_endpoint(true, ip64 && hub_is_v6).is_some();
                     let line = if quicklist {
-                        nmdc_myinfo(cfg, advertised_active, local_addr.is_some())
+                        nmdc_myinfo(cfg, advertised_active, local_addr.is_some(), ip64, ipv4_available)
                     } else {
                         format!("$ValidateNick {}|", cfg.nick)
                     };
                     if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
                     sent_nick = true;
+                }
+                if fdcx_supported && authenticated {
+                    let address = cfg.transfers.fdcx_local_address();
+                    if address != fdcx_announced {
+                        let line = if address.is_empty() { "$FDCX |".to_owned() } else {
+                            format!("$FDCX {address} {}|", cfg.transfers.keyprint())
+                        };
+                        if stream.write_all(line.as_bytes()).await.is_err() { return false; }
+                        cfg.transfers.fdcx_hub(&cfg.url, !address.is_empty());
+                        fdcx_announced = address;
+                    }
                 }
                 if avatar_supported && sent_nick {
                     let current = cfg.transfers.profile_avatar_hash();
@@ -629,6 +816,11 @@ where
                                         _ = req.reply.closed() => {}
                                         result = tokio::time::timeout(Duration::from_secs(24 * 3600),
                                             manager.nmdc_nat_transfer(round.candidates, false, &nick, &round.nick, &encoding, &hub, Some((&req.identifier, req.download.as_ref())))) => {
+                                            if result.as_ref().is_ok_and(|result| result.is_ok()) {
+                                                let _ = events.send(EngineEvent::HubDiagnostic {
+                                                    hub_url: hub.clone(), message: format!("NMDC NAT · передача от {} завершена", round.nick),
+                                                });
+                                            }
                                             let _ = req.reply.send(result.unwrap_or_else(|_| Err(request_error("Истекло время передачи NMDC NAT"))));
                                         }
                                     }
@@ -691,8 +883,27 @@ where
                         if disconnected { return false; }
                     }
                     HubCommand::Fetch { nick, identifier, download, reply } => {
+                        if let Some(crate::transfer::NmdcDownload::Wallet(wallet)) = download.as_ref() {
+                            if let Some(channel) = ccpm_channels.get(&nick).filter(|channel| channel.ready) {
+                                if let Err(error) = channel.sender.try_send(crate::nmdc_ccpm::Command::VerifyWallet(wallet.clone(), reply)) {
+                                    if let crate::nmdc_ccpm::Command::VerifyWallet(_, reply) = error.into_inner() {
+                                        let _ = reply.send(Err(request_error("Канал CCPM занят")));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(channel) = ccpm_channels.get_mut(&nick).filter(|channel| channel.nat) {
+                            if !channel.sender.is_closed() {
+                                if channel.ready && channel.sender.try_send(crate::nmdc_ccpm::Command::Release).is_ok() {
+                                    channel.ready = false;
+                                }
+                                let _ = reply.send(Err(CoreError::NmdcPeerBusy));
+                                continue;
+                            }
+                        }
                         if request.as_ref().is_some_and(|r| r.deadline > Instant::now() && !r.reply.is_closed()) {
-                            let _ = reply.send(Err(request_error("Уже запрошено подключение к участнику этого хаба")));
+                            let _ = reply.send(Err(CoreError::NmdcPeerBusy));
                             continue;
                         }
                         if !users.contains_key(&nick) || nick == cfg.nick || nick.contains([' ', '|', '$']) {
@@ -700,12 +911,16 @@ where
                             continue;
                         }
                         let secure = tls_supported && peer_tls.contains(&nick);
+                        if matches!(download, Some(crate::transfer::NmdcDownload::Wallet(_))) && (!secure || !fdcx_supported) {
+                            let _ = reply.send(Err(request_error("Для проверки адреса FDCX нужно согласованное TLS-соединение")));
+                            continue;
+                        }
                         let peer_active = users.get(&nick).and_then(|u| u.tcp_active);
-                        let endpoint = cfg.transfers.nmdc_endpoint(secure).filter(|_| peer_active != Some(true));
+                        let endpoint = cfg.transfers.nmdc_endpoint(secure, ip64 && hub_is_v6).filter(|_| peer_active != Some(true));
                         if let Some(addr) = endpoint {
                             let ip = users.get(&nick).and_then(|u| u.ip.parse().ok());
                             if !advertised_active {
-                                if stream.write_all(&enc.encode(&nmdc_myinfo(cfg, true, local_addr.is_some()))).await.is_err() { return false; }
+                                if stream.write_all(&enc.encode(&nmdc_myinfo(cfg, true, local_addr.is_some(), ip64, ipv4_available))).await.is_err() { return false; }
                                 advertised_active = true;
                             }
                             match cfg.transfers.expect_nmdc(ip, secure) {
@@ -744,27 +959,116 @@ where
                             return false;
                         }
                     }
+                    HubCommand::ReportFdcxTip { txid, reply } => {
+                        if !authenticated || !fdcx_supported || !crate::nmdc_fdcx::valid_txid(&txid)
+                            || !fdcx_hub_wallet.as_ref().is_some_and(|wallet| wallet.minimum_tip > 0) {
+                            let _ = reply.send(Err(request_error("Хаб не принимает уведомления FDCX или указан неверный TXID")));
+                            continue;
+                        }
+                        if reported_tips.len() >= 256 || !reported_tips.insert(txid.clone()) {
+                            let _ = reply.send(Err(request_error("Уже отправлено уведомление FDCX или достигнут лимит сессии")));
+                            continue;
+                        }
+                        if stream.write_all(format!("$FDCXT {txid}|").as_bytes()).await.is_err() { return false; }
+                        let _ = reply.send(Ok(()));
+                    }
+                    HubCommand::VerifyFdcxRelay { nick, expected, mut reply } => {
+                        let address = cfg.transfers.fdcx_local_address();
+                        let source = cfg.fdcx_relay.clone().filter(|_| authenticated && fdcx_supported && !address.is_empty()
+                            && !nick.contains([' ', '|', '$'])
+                            && users.get(&nick).and_then(|user| user.fdcx.as_ref()) == Some(&expected));
+                        let Some(endpoint) = source else {
+                            let _ = reply.send(Err(request_error("Ретранслятор FDCX недоступен")));
+                            continue;
+                        };
+                        let Ok(slot) = relay_slots.clone().try_acquire_owned() else {
+                            let _ = reply.send(Err(request_error("Ретранслятор FDCX занят")));
+                            continue;
+                        };
+                        let token = rand::random::<[u8; 16]>().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                        let line = format!("$FDCXR {nick} {token}|");
+                        if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                        let request = crate::nmdc_fdcx::RelayRequest {
+                            endpoint, token, nick: cfg.nick.clone(), peer: nick, address,
+                            expected, encoding: enc.clone(), tls: cfg.transfers.tls_material(), checking: true,
+                        };
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            tokio::select! {
+                                _ = reply.closed() => {}
+                                result = request.exchange() => { let _ = reply.send(result); }
+                            }
+                        });
+                    }
+                    HubCommand::OpenPrivateChannel { target, reply } => {
+                        if !authenticated || !ccpm_supported || !tls_supported || !valid_ccpm_peer(cfg, &users, &target) {
+                            let _ = reply.send(Err(request_error("Прямой личный чат CCPM недоступен")));
+                            continue;
+                        }
+                        if ccpm_channels.contains_key(&target) || ccpm_waiting.contains_key(&target) {
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        if ccpm_channels.len() + ccpm_waiting.len() >= 32 {
+                            let _ = reply.send(Err(request_error("Слишком много прямых личных чатов")));
+                            continue;
+                        }
+                        let endpoint = cfg.transfers.nmdc_endpoint(true, ip64 && hub_is_v6)
+                            .filter(|_| users.get(&target).and_then(|user| user.tcp_active) != Some(true));
+                        let mut offered = false;
+                        let line = if let Some(address) = endpoint {
+                            let ip = users.get(&target).and_then(|user| user.ip.parse().ok());
+                            let receiver = match cfg.transfers.expect_nmdc(ip, true) {
+                                Ok(receiver) => receiver,
+                                Err(error) => { let _ = reply.send(Err(error)); continue; }
+                            };
+                            ccpm_id += 1;
+                            ccpm_channels.insert(target.clone(), start_ccpm(cfg, &enc, &target,
+                                PrivateTransport::Listen(receiver), events, &ccpm_updates, ccpm_id));
+                            offered = true;
+                            format!("$ConnectToMe {target} {address}PS|")
+                        } else {
+                            format!("$RevConnectToMe {} {target} P|", cfg.nick)
+                        };
+                        if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                        ccpm_waiting.insert(target, PrivateWaiting::new(offered));
+                        let _ = reply.send(Ok(()));
+                    }
+                    HubCommand::FetchCcpmAttachment { target, hash, reply } => {
+                        if let Some(channel) = ccpm_channels.get(&target).filter(|channel| channel.ready) {
+                            if let Err(error) = channel.sender.try_send(crate::nmdc_ccpm::Command::Download(hash, reply)) {
+                                if let crate::nmdc_ccpm::Command::Download(_, reply) = error.into_inner() {
+                                    let _ = reply.send(Err(request_error("Канал CCPM занят")));
+                                }
+                            }
+                        } else {
+                            let _ = reply.send(Err(request_error("Прямой чат CCPM закрыт")));
+                        }
+                    }
                     HubCommand::PrivateMessage { target, message } => {
-                        let line = format!(
-                            "$To: {target} From: {} $<{}> {}|",
-                            cfg.nick,
-                            cfg.nick,
-                            dc_proto::escape_nmdc(&message)
-                        );
-                        if stream.write_all(&enc.encode(&line)).await.is_err() {
+                        if let Some(channel) = ccpm_channels.get(&target).filter(|channel| channel.ready && !channel.sender.is_closed()) {
+                            if channel.sender.try_send(crate::nmdc_ccpm::Command::Message(message)).is_err() {
+                                let _ = events.send(EngineEvent::HubDiagnostic {
+                                    hub_url: cfg.url.clone(), message: "CCPM · буфер сообщений заполнен".into(),
+                                });
+                            }
+                        } else if let Some(waiting) = ccpm_waiting.get_mut(&target) {
+                            if waiting.messages.len() < 24 { waiting.messages.push(message); }
+                            else {
+                                let _ = events.send(EngineEvent::HubDiagnostic {
+                                    hub_url: cfg.url.clone(), message: "CCPM · буфер сообщений заполнен".into(),
+                                });
+                            }
+                        } else if send_nmdc_private(&mut stream, cfg, &enc, events, target, message).await.is_err() {
                             return false;
                         }
-                        let _ = events.send(EngineEvent::Chat(ChatMessage {
-                            hub_url: cfg.url.clone(), from: cfg.nick.clone(), to: Some(target), text: message,
-                            timestamp: Utc::now().timestamp(), is_pm: true, outgoing: true,
-                        }));
                     }
                     HubCommand::Search { text, tth, .. } => {
-                        let active = cfg.udp_search.as_ref().and_then(|udp| udp.endpoint()).zip(remote_addr)
-                            .filter(|_| cfg.transfers.nmdc_endpoint(false).is_some());
+                        let active = cfg.udp_search.as_ref().and_then(|udp| udp.endpoint(ip64 && hub_is_v6)).zip(remote_addr)
+                            .filter(|_| cfg.transfers.nmdc_endpoint(false, ip64 && hub_is_v6).is_some());
                         let source = active.map(|(address, _)|address.to_string()).unwrap_or_else(|| format!("Hub:{}", cfg.nick));
                         if active.is_some() && !advertised_active {
-                            if stream.write_all(&enc.encode(&nmdc_myinfo(cfg, true, local_addr.is_some()))).await.is_err() { return false; }
+                            if stream.write_all(&enc.encode(&nmdc_myinfo(cfg, true, local_addr.is_some(), ip64, ipv4_available))).await.is_err() { return false; }
                             advertised_active = true;
                         }
                         let line = if let Some(ref h) = tth {
@@ -858,7 +1162,10 @@ where
                     match NmdcCommand::parse_bytes(frame, &frame_encoding) {
                         NmdcCommand::Lock { lock, .. } => {
                             if is_extended_lock(&lock) {
-                                let _ = stream.write_all(b"$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL SearchRule NATIP6 FailOver NickRule ZPipe0 ZLine NoHello QuickList SaltPass PortTest|").await;
+                                let addressing = if cfg.ip64 { "IPv4 IP64" } else { "NATIP6" };
+                                let wallet_feature = if cfg.transfers.fdcx_local_address().is_empty() { "" } else { " FDCX" };
+                                let features = format!("$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL {addressing} CCPM FailOver NickRule ZPipe0 ZLine NoHello QuickList SaltPass PortTest{wallet_feature}|");
+                                let _ = stream.write_all(features.as_bytes()).await;
                             }
                             let key = lock_to_key(&lock);
                             let mut key_cmd = b"$Key ".to_vec();
@@ -876,9 +1183,13 @@ where
                                 quicklist = features.iter().any(|feature| feature == "QuickList");
                                 if identify_at.is_some() { identify_at = Some(Instant::now()); }
                             }
+                            fdcx_supported |= !cfg.transfers.fdcx_local_address().is_empty()
+                                && features.iter().any(|feature| feature == "FDCX");
+                            ccpm_supported |= features.iter().any(|feature| feature == "CCPM");
                             avatar_supported |= features.iter().any(|feature| feature == "Avatar");
                             tls_supported |= features.iter().any(|feature| feature == "TLS");
-                            nat_ip6 |= features.iter().any(|feature| feature == "NATIP6");
+                            nat_ip6 |= !cfg.ip64 && features.iter().any(|feature| feature == "NATIP6");
+                            ip64 |= cfg.ip64 && features.iter().any(|feature| feature == "IP64");
                             failover_supported |= features.iter().any(|feature| feature == "FailOver");
                             port_test_supported |= features.iter().any(|feature| feature == "PortTest");
                             tls_supported |= nat_ip6;
@@ -921,9 +1232,9 @@ where
                             if nick == cfg.nick && !authenticated {
                                 authenticated = true;
                                 let _ = stream.write_all(b"$Version 1,0091|").await;
-                                advertised_active = cfg.transfers.nmdc_endpoint(false).is_some() || cfg.transfers.nmdc_endpoint(true).is_some();
+                                advertised_active = cfg.transfers.nmdc_endpoint(false, ip64 && hub_is_v6).is_some() || cfg.transfers.nmdc_endpoint(true, ip64 && hub_is_v6).is_some();
                                 if !quicklist {
-                                    let myinfo = format!("{}$GetNickList|", nmdc_myinfo(cfg, advertised_active, local_addr.is_some()));
+                                    let myinfo = format!("{}$GetNickList|", nmdc_myinfo(cfg, advertised_active, local_addr.is_some(), ip64, ipv4_available));
                                     if stream.write_all(&enc.encode(&myinfo)).await.is_err() { return false; }
                                 }
                                 let _ = events.send(EngineEvent::HubStatus {
@@ -933,10 +1244,28 @@ where
                                 });
                             }
                         }
+                        NmdcCommand::RevConnectToMe { from, to }
+                            if authenticated && ccpm_supported && tls_supported && to == format!("{} P", cfg.nick) =>
+                        {
+                            if !valid_ccpm_peer(cfg, &users, &from)
+                                || ccpm_channels.contains_key(&from) || ccpm_waiting.len() >= 32 { continue; }
+                            let line = if let Some(address) = cfg.transfers.nmdc_endpoint(true, ip64 && hub_is_v6) {
+                                let ip = users.get(&from).and_then(|user| user.ip.parse().ok());
+                                let Ok(receiver) = cfg.transfers.expect_nmdc(ip, true) else { continue; };
+                                ccpm_id += 1;
+                                ccpm_channels.insert(from.clone(), start_ccpm(cfg, &enc, &from,
+                                    PrivateTransport::Listen(receiver), events, &ccpm_updates, ccpm_id));
+                                format!("$ConnectToMe {from} {address}PS|")
+                            } else if let Some(local) = local_addr.filter(|local| local.is_ipv4() && nat_peers.contains(&from)) {
+                                format!("$ConnectToMe {from} {local}NPS {}|", cfg.nick)
+                            } else { continue; };
+                            ccpm_waiting.entry(from).or_insert_with(|| PrivateWaiting::new(true)).offered = true;
+                            if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                        }
                         NmdcCommand::RevConnectToMe { from, to } if to == cfg.nick => {
                             if from != cfg.nick && users.contains_key(&from) && !from.contains([' ', '|', '$']) {
                                 let secure = tls_supported && peer_tls.contains(&from);
-                                if let Some(address) = cfg.transfers.nmdc_endpoint(secure) {
+                                if let Some(address) = cfg.transfers.nmdc_endpoint(secure, ip64 && hub_is_v6) {
                                     let ip = users.get(&from).and_then(|u| u.ip.parse().ok());
                                     if let Ok(receiver) = cfg.transfers.expect_nmdc(ip, secure) {
                                         let suffix = if secure { "S" } else { "" };
@@ -959,6 +1288,41 @@ where
                             }
                         }
                         NmdcCommand::Raw(ref line) if line.starts_with("$ConnectToMe ") => {
+                            if let Some((target, address, sender, role)) = ccpm_connect_frame(line) {
+                                if !authenticated || !ccpm_supported || !tls_supported || target != cfg.nick
+                                    || !valid_ccpm_peer(cfg, &users, sender)
+                                    || peer_address(&address.ip().to_string(), address.port(), cfg.allow_private_peers).is_none() {
+                                    continue;
+                                }
+                                let requested = ccpm_waiting.get(sender);
+                                let ccpm_route = match role {
+                                    None if address.is_ipv4() || ip64 => PrivateTransport::Connect(address),
+                                    Some(role) if requested.is_some() && (role == 'N' || requested.is_some_and(|waiting| waiting.offered)) => {
+                                        let local = if address.is_ipv6() {
+                                            if nat_ip6 { proved_v6 } else { None }
+                                        } else { local_addr.filter(|local| local.is_ipv4()) };
+                                        let Some(local) = local else { continue; };
+                                        if role == 'N' {
+                                            let advertised = local_addr.unwrap_or(local);
+                                            let line = format!("$ConnectToMe {sender} {advertised}RPS|");
+                                            if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                                        }
+                                        PrivateTransport::Nat { local, remote: address, server: role == 'R' }
+                                    }
+                                    _ => continue,
+                                };
+                                let preferred_connector = enc.encode(&cfg.nick) > enc.encode(sender);
+                                let connecting = !matches!(ccpm_route, PrivateTransport::Nat { server: true, .. });
+                                if ccpm_channels.get(sender).is_some_and(|channel| channel.connecting == preferred_connector || connecting != preferred_connector) {
+                                    continue;
+                                }
+                                if ccpm_channels.len() >= 32 && !ccpm_channels.contains_key(sender) { continue; }
+                                ccpm_waiting.entry(sender.to_owned()).or_insert_with(|| PrivateWaiting::new(false));
+                                ccpm_id += 1;
+                                ccpm_channels.insert(sender.to_owned(), start_ccpm(cfg, &enc, sender,
+                                    ccpm_route, events, &ccpm_updates, ccpm_id));
+                                continue;
+                            }
                             match crate::nmdc_nat::parse(line) {
                                 Some(crate::nmdc_nat::Frame::Proof { target, address, token })
                                     if target == cfg.nick && nat_ip6 && !proof_started
@@ -1040,6 +1404,21 @@ where
                         }
                         NmdcCommand::ConnectToMe { nick, address, port, tls } if nick == cfg.nick => {
                             if let Some(addr) = peer_address(&address, port, cfg.allow_private_peers) {
+                                if addr.is_ipv6() && !ip64 { continue; }
+                                if ip64 && hub_is_v6 && !sent_ipv4_probe && addr.is_ipv4()
+                                    && !tls && addr.port() == connected_url.port
+                                    && tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(connected_url.socket_addr_str()))
+                                        .await.is_ok_and(|addrs| addrs.is_ok_and(|mut addrs| addrs.any(|candidate| candidate == addr)))
+                                {
+                                    sent_ipv4_probe = true;
+                                    let greeting = enc.encode(&format!("$MyNick {}|", cfg.nick));
+                                    tokio::spawn(async move {
+                                        if let Ok(Ok(mut probe)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+                                            let _ = probe.write_all(&greeting).await;
+                                        }
+                                    });
+                                    continue;
+                                }
                                 if let Some(mut r) = request.take().filter(|r| r.deadline > Instant::now() && !r.reply.is_closed()) {
                                     let manager = cfg.transfers.clone();
                                     let local_nick = cfg.nick.clone();
@@ -1082,6 +1461,69 @@ where
                                     }
                                 }
                                 publish_commands(events, &cfg.url, &commands);
+                            }
+                        }
+                        NmdcCommand::Raw(line) if authenticated && fdcx_supported && line.starts_with("$FDCXR ") => {
+                            let Some((peer, token)) = line[7..].split_once(' ') else { continue; };
+                            let address = cfg.transfers.fdcx_local_address();
+                            if address.is_empty() || !crate::nmdc_fdcx::relay_token(token) || peer == cfg.nick { continue; }
+                            let (Some(endpoint), Some(expected)) = (
+                                cfg.fdcx_relay.clone(),
+                                users.get(peer).filter(|user| !user.is_bot).and_then(|user| user.fdcx.clone()),
+                            ) else { continue; };
+                            let Ok(slot) = relay_slots.clone().try_acquire_owned() else { continue; };
+                            let request = crate::nmdc_fdcx::RelayRequest {
+                                endpoint, token: token.to_owned(), nick: cfg.nick.clone(), peer: peer.to_owned(),
+                                address, expected, encoding: enc.clone(), tls: cfg.transfers.tls_material(), checking: false,
+                            };
+                            tokio::spawn(async move { let _slot = slot; let _ = request.exchange().await; });
+                        }
+                        NmdcCommand::Raw(line) if fdcx_supported && line.starts_with("$FDCXH") => {
+                            let own = cfg.transfers.fdcx_local_address();
+                            let wallet = (|| {
+                                let mut fields = line.strip_prefix("$FDCXH ")?.split_ascii_whitespace();
+                                let address = fields.next()?;
+                                let minimum_tip = fields.next()?.parse().ok()?;
+                                if fields.next().is_some() || crate::nmdc_fdcx::address_network(address)? != crate::nmdc_fdcx::address_network(&own)? {
+                                    return None;
+                                }
+                                Some(crate::FdcxHubWallet { address: address.to_owned(), minimum_tip,
+                                    pinned_hub: connected_url.protocol.is_tls() && connected_url.keyprint.is_some(),
+                                    payer_tag: crate::nmdc_fdcx::tip_tag(&fdcx_hub_name, &enc.encode(&cfg.nick)),
+                                })
+                            })();
+                            fdcx_hub_wallet = wallet.clone();
+                            let _ = events.send(EngineEvent::FdcxHubWallet { hub_url: cfg.url.clone(), wallet });
+                        }
+                        NmdcCommand::Raw(line) if fdcx_supported && line.starts_with("$FDCX ") => {
+                            let own = cfg.transfers.fdcx_local_address();
+                            for value in line[6..].split("$$").take(100_000) {
+                                let mut fields = value.split_ascii_whitespace();
+                                let Some(nick) = fields.next() else { continue; };
+                                if nick.len() > 160 || nick.contains(['$', '|']) { continue; }
+                                match (fields.next(), fields.next(), fields.next()) {
+                                    (None, None, None) => {
+                                        if let Some(user) = users.get_mut(nick) { user.fdcx = None; changed = true; }
+                                    }
+                                    (Some(address), Some(keyprint), None) => {
+                                        if let Some(wallet) = crate::nmdc_fdcx::parse_wallet(address, keyprint, &own) {
+                                            if users.len() < 100_000 || users.contains_key(nick) {
+                                                users.entry(nick.to_owned()).or_insert_with(|| OnlineUser {
+                                                    nick: nick.to_owned(), ..Default::default()
+                                                }).fdcx = Some(wallet);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        NmdcCommand::Raw(line) if ccpm_supported && line.starts_with("$CCPM ") => {
+                            if let Some((nick, reason)) = line[6..].split_once(' ') {
+                                if matches!(reason, "off" | "unreachable" | "denied") {
+                                    if let Some(waiting) = ccpm_waiting.get_mut(nick) { waiting.until = Instant::now(); }
+                                }
                             }
                         }
                         NmdcCommand::Raw(line) if port_test_supported && line.starts_with("$PortTest ")
@@ -1188,6 +1630,15 @@ where
                             }
                         }
                         NmdcCommand::HubName(name) => {
+                            if let Some(raw) = frame.strip_prefix(b"$HubName ") {
+                                fdcx_hub_name = raw[..raw.len().min(1024)].to_vec();
+                                if let Some(wallet) = fdcx_hub_wallet.as_mut() {
+                                    wallet.payer_tag = crate::nmdc_fdcx::tip_tag(&fdcx_hub_name, &enc.encode(&cfg.nick));
+                                    let _ = events.send(EngineEvent::FdcxHubWallet {
+                                        hub_url: cfg.url.clone(), wallet: Some(wallet.clone()),
+                                    });
+                                }
+                            }
                             let _ = events.send(EngineEvent::HubName {
                                 hub_url: cfg.url.clone(),
                                 name,
@@ -1246,6 +1697,11 @@ where
                             changed = true;
                         }
                         NmdcCommand::MyInfo(info) => {
+                            if ip64 && info.nick == cfg.nick && info.flag & 0x40 != 0 && !ipv4_available {
+                                ipv4_available = true;
+                                let line = nmdc_myinfo(cfg, advertised_active, local_addr.is_some(), ip64, ipv4_available);
+                                if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                            }
                             if quicklist && sent_nick && info.nick == cfg.nick && !authenticated {
                                 authenticated = true;
                                 let _ = events.send(EngineEvent::HubStatus {
@@ -1267,7 +1723,7 @@ where
                                 peer_tls: info.flag & 0x10 != 0,
                                 share_bytes: info.share_size,
                                 slots: info.slots.unwrap_or(0),
-                                tcp_active: info.active,
+                                tcp_active: if ip64 && hub_is_v6 { info.active_ipv6 } else { info.active },
                                 is_op: operators.contains(&info.nick),
                                 is_bot: bots.contains(&info.nick),
                                 ..users.remove(&info.nick).unwrap_or_default()
@@ -1288,6 +1744,8 @@ where
                             changed = true;
                         }
                         NmdcCommand::Quit(nick) => {
+                            ccpm_channels.remove(&nick);
+                            ccpm_waiting.remove(&nick);
                             peer_tls.remove(&nick);
                             nat_peers.remove(&nick);
                             operators.remove(&nick);
@@ -1382,6 +1840,18 @@ where
             Some(cmd) = rx.recv() => {
                 match cmd {
                     HubCommand::Disconnect => return true,
+                    HubCommand::FetchCcpmAttachment { reply, .. } => {
+                        let _ = reply.send(Err(request_error("Вложения CCPM доступны для NMDC")));
+                    }
+                    HubCommand::ReportFdcxTip { reply, .. } => {
+                        let _ = reply.send(Err(request_error("Уведомления FDCX доступны для NMDC")));
+                    }
+                    HubCommand::VerifyFdcxRelay { reply, .. } => {
+                        let _ = reply.send(Err(request_error("Проверка FDCX доступна для NMDC")));
+                    }
+                    HubCommand::OpenPrivateChannel { reply, .. } => {
+                        let _ = reply.send(Err(request_error("Эта команда прямого чата доступна для NMDC")));
+                    }
                     HubCommand::CheckPorts { reply } => {
                         let _ = reply.send(Err(request_error("Эта проверка портов доступна для NMDC")));
                     }

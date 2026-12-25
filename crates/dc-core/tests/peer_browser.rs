@@ -11,6 +11,8 @@ async fn engine_with_mode(active: bool) -> (tempfile::TempDir, DcEngine) {
     paths.ensure_dirs().unwrap();
     let cfg = AppConfig {
         nick: "Tester".into(),
+        download_dir: dir.path().join("download").to_string_lossy().into_owned(),
+        incomplete_dir: dir.path().join("incomplete").to_string_lossy().into_owned(),
         incoming_mode: if active {
             dc_storage::IncomingMode::Direct
         } else {
@@ -674,4 +676,320 @@ async fn nmdc_redirect_requires_its_own_password() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn nmdc_queue_overlaps_two_ranges_on_the_same_hub() {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let (dir, engine) = engine().await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub.local_addr().unwrap();
+        let url = format!("dchub://{hub_addr}");
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let payload = std::sync::Arc::new((0..4 * 1024 * 1024 + 75_321).map(|i| (i / 263) as u8).collect::<Vec<_>>());
+        let hash = compute_subtree_root(&payload).to_base32();
+        let len = payload.len();
+        let announce = hash.clone();
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            login_fixture(&mut socket, "").await;
+            for nick in ["Left", "Right"] {
+                socket.get_mut().write_all(format!("$MyINFO $ALL {nick} <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$123$|").as_bytes()).await.unwrap();
+            }
+            read_until(&mut socket, b'|', b"$Search Hub:Tester ").await;
+            let response = ["Left", "Right"].map(|nick| format!("$SR {nick} data.bin\x05{len} 1/1\x05TTH:{announce} ({hub_addr})\x05Tester|")).concat();
+            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            for _ in 0..2 {
+                let request = read_until(&mut socket, b'|', b"$RevConnectToMe Tester ").await;
+                let address = if request.ends_with(b" Left|") { first_addr } else { second_addr };
+                socket.get_mut().write_all(format!("$ConnectToMe Tester {address}|").as_bytes()).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let peers = [(first, "Left"), (second, "Right")].map(|(peer, nick)| {
+            let (barrier, payload, hash) = (barrier.clone(), payload.clone(), hash.clone());
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(peer.accept().await.unwrap().0);
+                socket.get_mut().write_all(format!("$MyNick {nick}|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Direction Upload 42|$Key test|").as_bytes()).await.unwrap();
+                let request = read_until(&mut socket, b'|', b"$ADCGET file ").await;
+                let request = std::str::from_utf8(&request).unwrap().trim_end_matches('|');
+                let items = request.split_ascii_whitespace().collect::<Vec<_>>();
+                assert_eq!(items[2], format!("TTH/{hash}"));
+                let offset = items[3].parse::<usize>().unwrap();
+                let size = items[4].parse::<usize>().unwrap();
+                barrier.wait().await;
+                socket.get_mut().write_all(format!("$ADCSND file TTH/{hash} {offset} {size}|").as_bytes()).await.unwrap();
+                socket.get_mut().write_all(&payload[offset..offset+size]).await.unwrap();
+                (offset, size)
+            })
+        });
+        handle.add_queue_item_in(&hash, "parallel.bin", len as u64, dir.path()).unwrap();
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        let [left, right] = peers;
+        let mut ranges = [left.await.unwrap(), right.await.unwrap()];
+        ranges.sort_unstable();
+        assert_eq!(ranges, [(0, 4 * 1024 * 1024), (4 * 1024 * 1024, 75_321)]);
+        while !handle.snapshot().queue.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(std::fs::read(dir.path().join("parallel.bin")).unwrap(), *payload);
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
+}
+
+async fn login_fixture(socket: &mut BufReader<TcpStream>, features: &str) {
+    socket
+        .get_mut()
+        .write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|")
+        .await
+        .unwrap();
+    read_until(socket, b'|', b"$ValidateNick Tester|").await;
+    socket
+        .get_mut()
+        .write_all(format!("$Supports {features}|$Hello Tester|").as_bytes())
+        .await
+        .unwrap();
+    read_until(socket, b'|', b"$MyINFO ").await;
+}
+
+#[tokio::test]
+async fn nmdc_ccpm_sends_utf8_on_tls_and_falls_back_after_refusal() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let (dir, engine) = engine().await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", hub.local_addr().unwrap());
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let tls = dc_core::tls::TlsMaterial::load_or_generate(&dir.path().join("ccpm")).unwrap();
+        let hub_task = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            login_fixture(&mut socket, "TLS CCPM").await;
+            for nick in ["Peer", "Refused"] {
+                socket.get_mut().write_all(format!("$MyINFO $ALL {nick} <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x11$$123$|").as_bytes()).await.unwrap();
+            }
+            read_until(&mut socket, b'|', b"$RevConnectToMe Tester Peer P|").await;
+            socket.get_mut().write_all(format!("$ConnectToMe Tester {address}PS Peer|").as_bytes()).await.unwrap();
+            read_until(&mut socket, b'|', b"$RevConnectToMe Tester Refused P|").await;
+            socket.get_mut().write_all(b"$CCPM Refused denied|").await.unwrap();
+            assert_eq!(read_until(&mut socket, b'|', b"$To: ").await, b"$To: Refused From: Tester $<Tester> fallback|");
+            std::future::pending::<()>().await;
+        });
+        let attachment = b"fixture with raw | separators $ and binary data".repeat(2200);
+        let fixture_bytes = attachment.clone();
+        let hash = compute_subtree_root(&attachment);
+        let magnet = dc_proto::MagnetLink::new(hash, Some(attachment.len() as u64), Some("ccpm-fixture.bin".into())).to_uri();
+        let peer_task = tokio::spawn(async move {
+            let (socket, _) = peer.accept().await.unwrap();
+            let socket = tls.acceptor().accept(socket).await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = Vec::new();
+            socket.read_until(b'|', &mut line).await.unwrap();
+            assert_eq!(line, b"$MyNick Tester|");
+            line.clear();
+            socket.read_until(b'|', &mut line).await.unwrap();
+            let lock = line.strip_prefix(b"$Lock ").unwrap().split(|byte| *byte == b' ').next().unwrap();
+            let test_lock = b"EXTENDEDPROTOCOLABCABCABCABCABCABC";
+            let mut greeting = b"$MyNick Peer|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Supports ADCGet|$Direction Upload 1|$Key ".to_vec();
+            greeting.extend_from_slice(&dc_proto::lock_to_key(lock));
+            greeting.push(b'|');
+            socket.get_mut().write_all(&greeting).await.unwrap();
+            for expected in [b"$Supports CCPM|".to_vec(), b"$Direction PM 5678|".to_vec(), {
+                let mut key = b"$Key ".to_vec();
+                key.extend_from_slice(&dc_proto::lock_to_key(test_lock));
+                key.push(b'|');
+                key
+            }] {
+                line.clear();
+                socket.read_until(b'|', &mut line).await.unwrap();
+                assert_eq!(line, expected);
+            }
+            socket.get_mut().write_all(b"|").await.unwrap();
+            line.clear();
+            socket.read_until(b'|', &mut line).await.unwrap();
+            assert_eq!(line, "$MSG Привет &#124; &#36;|".as_bytes());
+            socket.get_mut().write_all("$MSG Получено &#36;|".as_bytes()).await.unwrap();
+            socket.get_mut().write_all(format!("$FILE {hash} {} ccpm-fixture.bin|", fixture_bytes.len()).as_bytes()).await.unwrap();
+            line.clear();
+            socket.read_until(b'|', &mut line).await.unwrap();
+            assert_eq!(line, format!("$FILEGET {hash}|").as_bytes());
+            for (index, piece) in fixture_bytes.chunks(64 * 1024).enumerate() {
+                let header = format!("$FILEDATA {hash} {} {}|", index * 64 * 1024, piece.len());
+                socket.get_mut().write_all(header.as_bytes()).await.unwrap();
+                socket.get_mut().write_all(piece).await.unwrap();
+            }
+            socket.get_mut().flush().await.unwrap();
+            socket.get_mut().shutdown().await.unwrap();
+        });
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while handle.snapshot().hubs[0].users.len() != 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.open_nmdc_private_channel(&url, "Peer").await.unwrap();
+        handle.send_pm(&url, "Peer", "Привет | $").await.unwrap();
+        while !handle.snapshot().hubs[0].messages.iter().any(|message| message.text == magnet) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(handle.add_magnet_from_chat(&url, "Peer", &magnet).await.unwrap());
+        assert_eq!(std::fs::read(std::path::Path::new(&handle.config().download_dir).join("ccpm-fixture.bin")).unwrap(), attachment);
+        peer_task.await.unwrap();
+        handle.open_nmdc_private_channel(&url, "Refused").await.unwrap();
+        handle.send_pm(&url, "Refused", "fallback").await.unwrap();
+        loop {
+            let messages = &handle.snapshot().hubs[0].messages;
+            if messages.iter().any(|message| message.text == "Получено $")
+                && messages.iter().any(|message| message.text == "fallback" && message.outgoing) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.shutdown().await;
+        hub_task.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn nmdc_ip64_uses_ipv6_for_search_and_filelist() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::discover(Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        AppConfig {
+            nick: "Tester".into(),
+            nmdc_ip64: true,
+            bind_address: "::".into(),
+            external_ip6: "::1".into(),
+            incoming_mode: dc_storage::IncomingMode::Direct,
+            allow_private_peers: true,
+            enable_dht: false,
+            auto_update_geoip: false,
+            tcp_port: 0, tls_port: 0, udp_port: 0,
+            ..Default::default()
+        }.save(&paths.config_file).unwrap();
+        let engine = DcEngine::start(paths).await.unwrap();
+        let handle = engine.handle();
+        let hub = TcpListener::bind("[::1]:0").await.unwrap();
+        let hub_addr = hub.local_addr().unwrap();
+        let url = format!("dchub://{hub_addr}");
+        let peer = TcpListener::bind("[::1]:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Supports IP64 IPv4|").await.unwrap();
+            let features = read_until(&mut socket, b'|', b"$Supports ").await;
+            assert!(String::from_utf8_lossy(&features).contains("IPv4 IP64"));
+            assert!(!String::from_utf8_lossy(&features).contains("NATIP6"));
+            read_until(&mut socket, b'|', b"$ValidateNick Tester|").await;
+            socket.get_mut().write_all(b"$Hello Tester|").await.unwrap();
+            let info = read_until(&mut socket, b'|', b"$MyINFO ").await;
+            assert!(String::from_utf8_lossy(&info).contains(",M:NA,"));
+            socket.get_mut().write_all(b"$MyINFO $ALL Peer <Test V:1.0,M:PA,H:1/0/0,S:1>$ $100\x81$$123$|").await.unwrap();
+            let search = read_until(&mut socket, b'|', b"$Search ").await;
+            let source: std::net::SocketAddr = std::str::from_utf8(&search).unwrap().split_ascii_whitespace().nth(1).unwrap().parse().unwrap();
+            assert!(source.is_ipv6());
+            let udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+            udp.send_to(format!("$SR Peer sample.txt\x0542 1/5\x05TTH:ABC ({hub_addr})|").as_bytes(), source).await.unwrap();
+            read_until(&mut socket, b'|', b"$RevConnectToMe Tester Peer|").await;
+            socket.get_mut().write_all(format!("$ConnectToMe Tester {peer_addr}|").as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let peer_task = tokio::spawn(async move {
+            let mut socket = BufReader::new(peer.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$MyNick Peer|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Direction Upload 42|$Key Test|").await.unwrap();
+            read_until(&mut socket, b'|', b"$ADCGET file files.xml.bz2 ").await;
+            let list = list_payload(&Pid::generate().to_cid().to_base32());
+            socket.get_mut().write_all(format!("$ADCSND file files.xml.bz2 0 {}|", list.len()).as_bytes()).await.unwrap();
+            socket.get_mut().write_all(&list).await.unwrap();
+        });
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle.snapshot().hubs[0].users.iter().any(|user| user.nick == "Peer" && user.tcp_active == Some(true)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.search_on_hub(dc_core::SearchQuery { text: "sample".into(), ..Default::default() }, Some(&url)).await;
+        while handle.snapshot().search_results.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.fetch_peer_filelist(&url, "Peer").await.unwrap();
+        peer_task.await.unwrap();
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn nmdc_fdcx_matches_address_and_peer_tls_pin() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        const ADDRESS: &str = "fdcx1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq98qp4q";
+        let (dir, engine) = engine().await;
+        let handle = engine.handle();
+        let mut config = handle.config();
+        config.fdcx_address = ADDRESS.into();
+        handle.save_config(config).unwrap();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", hub.local_addr().unwrap());
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let tls = dc_core::tls::TlsMaterial::load_or_generate(&dir.path().join("fdcx")).unwrap();
+        let pin = tls.keyprint.clone();
+        let wrong_pin = dc_proto::compute_keyprint(b"other TLS certificate");
+        let (offered, expected) = (pin.clone(), wrong_pin.clone());
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            login_fixture(&mut socket, "TLS FDCX").await;
+            let publish = read_until(&mut socket, b'|', b"$FDCX ").await;
+            assert!(String::from_utf8_lossy(&publish).starts_with(&format!("$FDCX {ADDRESS} SHA256/")));
+            socket.get_mut().write_all(format!("$FDCX Peer {ADDRESS} {offered}$$|$FDCXH {ADDRESS} 5|$MyINFO $ALL Peer <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x11$$123$|").as_bytes()).await.unwrap();
+            for attempt in 0..2 {
+                read_until(&mut socket, b'|', b"$RevConnectToMe Tester Peer|").await;
+                socket.get_mut().write_all(format!("$ConnectToMe Tester {address}S|").as_bytes()).await.unwrap();
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    socket.get_mut().write_all(format!("$FDCX Peer {ADDRESS} {expected}|").as_bytes()).await.unwrap();
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let peer_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (client, _) = peer.accept().await.unwrap();
+                let mut socket = BufReader::new(tls.acceptor().accept(client).await.unwrap());
+                socket.get_mut().write_all(b"$MyNick Peer|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Supports FDCX ADCGet|$Direction Upload 42|$Key Test|").await.unwrap();
+                let mut frame = Vec::new();
+                loop {
+                    frame.clear();
+                    assert_ne!(socket.read_until(b'|', &mut frame).await.unwrap(), 0);
+                    if frame.starts_with(b"$FDCX ") { break; }
+                }
+                assert_eq!(frame, format!("$FDCX {ADDRESS}|").as_bytes());
+                socket.get_mut().write_all(format!("$FDCX {ADDRESS}|").as_bytes()).await.unwrap();
+                socket.get_mut().flush().await.unwrap();
+                socket.get_mut().shutdown().await.unwrap();
+            }
+        });
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        for (matches, expected) in [(true, pin), (false, wrong_pin)] {
+            while !handle.snapshot().hubs[0].users.iter().any(|user| {
+                user.peer_tls && user.fdcx.as_ref().is_some_and(|wallet| wallet.keyprint == expected)
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let verified = handle.verify_fdcx_wallet(&url, "Peer").await;
+            assert_eq!(handle.snapshot().hubs[0].fdcx.as_ref().unwrap().minimum_tip, 5);
+            assert_eq!(verified.is_ok(), matches);
+            if verified.is_ok() {
+                assert_eq!(verified.unwrap(), ADDRESS);
+            } else {
+                assert!(verified.unwrap_err().to_string().contains("не подтверждён"));
+            }
+        }
+        peer_task.await.unwrap();
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
 }

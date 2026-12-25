@@ -50,6 +50,8 @@ pub struct OnlineUser {
     #[serde(default)]
     pub avatar_tth: String,
     #[serde(default)]
+    pub fdcx: Option<crate::FdcxWallet>,
+    #[serde(default)]
     pub tcp_active: Option<bool>,
 }
 
@@ -103,6 +105,8 @@ pub struct HubSnapshot {
     #[serde(default)]
     pub nmdc_tls: bool,
     #[serde(default)]
+    pub fdcx: Option<crate::FdcxHubWallet>,
+    #[serde(default)]
     pub diagnostics: Vec<String>,
 }
 
@@ -142,6 +146,10 @@ pub enum EngineEvent {
         hub_url: String,
         status: String,
         connected: bool,
+    },
+    FdcxHubWallet {
+        hub_url: String,
+        wallet: Option<crate::FdcxHubWallet>,
     },
     HubTopic {
         hub_url: String,
@@ -322,12 +330,18 @@ impl DcEngine {
         transfers.set_profile_avatar(
             read_avatar(&avatar_path).filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
         );
+        transfers.set_fdcx_address(&config.fdcx_address);
         transfers.set_upload_slots(config.slots);
-        let (tcp_bound, tls_bound) = transfers.start_listeners(&config.bind_address).await;
+        let bind = if config.nmdc_ip64 && matches!(config.bind_address.as_str(), "0.0.0.0" | "") {
+            "::"
+        } else {
+            &config.bind_address
+        };
+        let (tcp_bound, tls_bound) = transfers.start_listeners(bind).await;
         if matches!(config.incoming_mode, dc_storage::IncomingMode::Direct) {
             if let Ok(ip) = config.external_ip.parse::<std::net::Ipv4Addr>() {
                 let address = |port: u16| std::net::SocketAddr::from((ip, port));
-                transfers.set_nmdc_endpoints(tcp_bound.map(address), tls_bound.map(address));
+                transfers.set_nmdc_endpoints(false, tcp_bound.map(address), tls_bound.map(address));
             }
         }
 
@@ -335,7 +349,7 @@ impl DcEngine {
             None
         } else {
             crate::nmdc_search::NmdcUdpSearch::bind(
-                &config.bind_address,
+                bind,
                 config.udp_port,
                 config.allow_private_peers,
                 events.clone(),
@@ -348,6 +362,27 @@ impl DcEngine {
                 (&nmdc_udp, config.external_ip.parse::<std::net::Ipv4Addr>())
             {
                 udp.advertise(std::net::SocketAddr::from((ip, udp.port())));
+            }
+        }
+
+        if config.nmdc_ip64
+            && !matches!(config.incoming_mode, dc_storage::IncomingMode::Passive)
+            && bind.parse::<std::net::Ipv6Addr>().is_ok()
+        {
+            if let Ok(ip) = config.external_ip6.trim().parse::<std::net::Ipv6Addr>() {
+                if config.allow_private_peers
+                    || !crate::rate_limit::is_private_or_local_ip(ip.into())
+                {
+                    let address = |port: u16| std::net::SocketAddr::from((ip, port));
+                    transfers.set_nmdc_endpoints(
+                        true,
+                        tcp_bound.map(address),
+                        tls_bound.map(address),
+                    );
+                    if let Some(udp) = &nmdc_udp {
+                        udp.advertise(address(udp.port()));
+                    }
+                }
             }
         }
 
@@ -487,6 +522,11 @@ impl DcEngine {
                             st.search_results.push(item);
                         }
                     }
+                    Ok(EngineEvent::FdcxHubWallet { hub_url, wallet }) => {
+                        if let Some(hub) = st_agg.write().hubs.get_mut(&hub_url) {
+                            hub.fdcx = wallet;
+                        }
+                    }
                     Ok(EngineEvent::HubDiagnostic { hub_url, message }) => {
                         if let Some(hub) = st_agg.write().hubs.get_mut(&hub_url) {
                             push_hub_diagnostic(hub, &message);
@@ -562,6 +602,7 @@ impl DcEngine {
                             udp.advertise(address);
                         }
                         h_net.transfers.set_nmdc_endpoints(
+                            false,
                             mapped("TCP").filter(|_| tcp_bound.is_some()),
                             mapped("TLS").filter(|_| tls_bound.is_some()),
                         );
@@ -680,6 +721,7 @@ impl DcEngineHandle {
     async fn run_nmdc_queue(&self) {
         use std::time::{Duration, Instant};
         let mut retry = HashMap::new();
+        let mut segment_fallback = std::collections::HashSet::new();
         let mut searched = HashMap::new();
         let mut next_search = Instant::now();
         loop {
@@ -689,6 +731,7 @@ impl DcEngineHandle {
             let Ok(queue) = self.storage.list_queue_items() else {
                 continue;
             };
+            segment_fallback.retain(|tth| queue.iter().any(|item| &item.tth == tth));
             let hubs: HashMap<_, _> = {
                 let state = self.state.read();
                 state
@@ -712,14 +755,54 @@ impl DcEngineHandle {
                     .storage
                     .list_queue_sources(&item.tth)
                     .unwrap_or_default();
-                if let Some(source) = sources.into_iter().find(|source| {
-                    hubs.contains_key(&source.hub_url)
-                        && !retry.contains_key(&(
-                            item.tth.clone(),
-                            source.hub_url.clone(),
-                            source.nick.clone(),
-                        ))
-                }) {
+                let eligible: Vec<_> = sources
+                    .into_iter()
+                    .filter(|source| {
+                        hubs.contains_key(&source.hub_url)
+                            && !retry.contains_key(&(
+                                item.tth.clone(),
+                                source.hub_url.clone(),
+                                source.nick.clone(),
+                            ))
+                    })
+                    .collect();
+                if item.size > crate::transfer::NMDC_SEGMENT_BYTES {
+                    if let [first, second, ..] = eligible.as_slice() {
+                        let target = Path::new(&item.target_path);
+                        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+                        let staged = parent.join(format!(".frostdc-{}.nmdc-part", item.tth));
+                        if !segment_fallback.contains(&item.tth) && !staged.exists() {
+                            let sources = [
+                                (first.clone(), hubs[&first.hub_url].clone()),
+                                (second.clone(), hubs[&second.hub_url].clone()),
+                            ];
+                            self.transfers.report_nmdc_segments(
+                                &item,
+                                Some(format!("{}, {}", first.nick, second.nick)),
+                            );
+                            let download = self.transfers.download_nmdc_segments(&item, &sources);
+                            tokio::pin!(download);
+                            let result = loop {
+                                tokio::select! {
+                                    result = &mut download => break Some(result),
+                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                                        if matches!(self.storage.queue_item_enabled(&item.tth), Ok(false)) { break None; }
+                                    }
+                                }
+                            };
+                            self.transfers.report_nmdc_segments(&item, None);
+                            if let Some(Err(error)) = result {
+                                segment_fallback.insert(item.tth.clone());
+                                let _ = self.events.send(EngineEvent::HubDiagnostic {
+                                    hub_url: first.hub_url.clone(),
+                                    message: error.to_string(),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(source) = eligible.into_iter().next() {
                     let identifier = format!("TTH/{}", item.tth);
                     let key = (
                         item.tth.clone(),
@@ -731,7 +814,7 @@ impl DcEngineHandle {
                     let scheduled = tx.try_send(HubCommand::Fetch {
                         nick: source.nick,
                         identifier,
-                        download: Some(item),
+                        download: Some(crate::transfer::NmdcDownload::Whole(item)),
                         reply,
                     });
                     if scheduled.is_ok() {
@@ -747,6 +830,9 @@ impl DcEngineHandle {
                             break;
                         }
                         if let Some(Ok(Err(error))) = completed {
+                            if matches!(error, CoreError::NmdcPeerBusy) {
+                                break;
+                            }
                             let _ = self.events.send(EngineEvent::HubDiagnostic {
                                 hub_url: source.hub_url,
                                 message: error.to_string(),
@@ -1040,6 +1126,8 @@ impl DcEngineHandle {
             let hub_cfg = HubConfig {
                 udp_search: self.nmdc_udp.clone(),
                 transfers: self.transfers.clone(),
+                fdcx_relay: crate::nmdc_fdcx::relay_endpoint(&st.config.fdcx_relay),
+                ip64: st.config.nmdc_ip64,
                 url: trimmed.clone(),
                 failover_urls,
                 nick: fav
@@ -1116,6 +1204,7 @@ impl DcEngineHandle {
                     image_url: String::new(),
                     topic: String::new(),
                     avatar_extension: false,
+                    fdcx: None,
                     nmdc_tls: false,
                     diagnostics: Vec::new(),
                 });
@@ -1185,6 +1274,108 @@ impl DcEngineHandle {
             label,
             nick,
             answers,
+            reply,
+        })
+        .await
+        .map_err(|_| CoreError::Hub("Хаб отключён".into()))?;
+        result
+            .await
+            .map_err(|_| CoreError::Hub("Хаб отключён".into()))?
+    }
+
+    pub async fn report_fdcx_tip(&self, hub: &str, txid: &str) -> Result<(), CoreError> {
+        let tx = self
+            .state
+            .read()
+            .hub_txs
+            .get(hub)
+            .cloned()
+            .ok_or_else(|| CoreError::Hub("Хаб не подключён".into()))?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tx.send(HubCommand::ReportFdcxTip {
+            txid: txid.to_owned(),
+            reply,
+        })
+        .await
+        .map_err(|_| CoreError::Hub("Хаб отключён".into()))?;
+        result
+            .await
+            .map_err(|_| CoreError::Hub("Хаб отключён".into()))?
+    }
+
+    pub async fn verify_fdcx_wallet(&self, hub: &str, target: &str) -> Result<String, CoreError> {
+        let (tx, wallet, relay) = {
+            let state = self.state.read();
+            let tx = state
+                .hub_txs
+                .get(hub)
+                .cloned()
+                .ok_or_else(|| CoreError::Hub("Хаб не подключён".into()))?;
+            let wallet = state
+                .hubs
+                .get(hub)
+                .and_then(|hub| hub.users.iter().find(|user| user.nick == target))
+                .and_then(|user| user.fdcx.clone())
+                .ok_or_else(|| CoreError::Hub("Участник не объявил адрес FDCX".into()))?;
+            (tx, wallet, !state.config.fdcx_relay.is_empty())
+        };
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tx.send(HubCommand::Fetch {
+            nick: target.to_owned(),
+            identifier: String::new(),
+            download: Some(crate::transfer::NmdcDownload::Wallet(wallet.clone())),
+            reply,
+        })
+        .await
+        .map_err(|_| CoreError::Hub("Хаб отключён".into()))?;
+        let direct = tokio::time::timeout(std::time::Duration::from_secs(30), result)
+            .await
+            .map_err(|_| {
+                CoreError::Transfer("Участник не подтвердил адрес FDCX за 30 секунд".into())
+            })
+            .and_then(|result| {
+                result.map_err(|_| CoreError::Transfer("Проверка адреса FDCX прервана".into()))
+            })
+            .and_then(|result| result.map(|_| ()));
+        if let Err(error) = direct {
+            if !relay {
+                return Err(error);
+            }
+            let (reply, result) = tokio::sync::oneshot::channel();
+            tx.send(HubCommand::VerifyFdcxRelay {
+                nick: target.to_owned(),
+                expected: wallet.clone(),
+                reply,
+            })
+            .await
+            .map_err(|_| CoreError::Hub("Хаб отключён".into()))?;
+            tokio::time::timeout(std::time::Duration::from_secs(15), result)
+                .await
+                .map_err(|_| {
+                    CoreError::Transfer(
+                        "Проверка адреса FDCX через ретранслятор не завершилась".into(),
+                    )
+                })?
+                .map_err(|_| CoreError::Transfer("Проверка адреса FDCX прервана".into()))??;
+        }
+        Ok(wallet.address)
+    }
+
+    pub async fn open_nmdc_private_channel(
+        &self,
+        hub: &str,
+        target: &str,
+    ) -> Result<(), CoreError> {
+        let tx = self
+            .state
+            .read()
+            .hub_txs
+            .get(hub)
+            .cloned()
+            .ok_or_else(|| CoreError::Hub("Хаб не подключён".into()))?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tx.send(HubCommand::OpenPrivateChannel {
+            target: target.to_string(),
             reply,
         })
         .await
@@ -1268,6 +1459,88 @@ impl DcEngineHandle {
 
     pub fn clear_search_results(&self) {
         self.state.write().search_results.clear();
+    }
+
+    pub async fn add_magnet_from_chat(
+        &self,
+        hub: &str,
+        peer: &str,
+        uri: &str,
+    ) -> Result<bool, CoreError> {
+        let link = MagnetLink::parse(uri)?;
+        let hash = link.tth.to_base32();
+        let direct = if !peer.is_empty()
+            && link
+                .size
+                .is_some_and(|size| (1..=crate::nmdc_ccpm::MAX_ATTACHMENT).contains(&size))
+        {
+            let tx = self.state.read().hub_txs.get(hub).cloned();
+            if let Some(tx) = tx {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(HubCommand::FetchCcpmAttachment {
+                        target: peer.to_owned(),
+                        hash: hash.clone(),
+                        reply,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), result)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(Result::ok)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(data) = direct else {
+            self.add_magnet(uri).await?;
+            return Ok(false);
+        };
+        let name = link
+            .name
+            .filter(|name| valid_download_component(name))
+            .unwrap_or_else(|| format!("{hash}.bin"));
+        let directory = std::path::PathBuf::from(&self.state.read().config.download_dir);
+        tokio::fs::create_dir_all(&directory).await?;
+        let path = directory.join(name);
+        let staged = directory.join(format!(
+            ".frostdc-{}.ccpm-part",
+            Pid::generate().to_base32()
+        ));
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staged)
+            .await?;
+        let published = async {
+            file.write_all(&data).await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::hard_link(&staged, &path).await
+        }
+        .await;
+        let _ = tokio::fs::remove_file(staged).await;
+        published?;
+        self.storage.record_finished_transfer(&FinishedTransfer {
+            id: 0,
+            direction: "download".into(),
+            tth: Some(hash),
+            path: path.to_string_lossy().into_owned(),
+            size: data.len() as u64,
+            peer_nick: Some(peer.to_owned()),
+            hub_url: Some(hub.to_owned()),
+            finished_at: chrono::Utc::now().timestamp(),
+        })?;
+        Ok(true)
     }
 
     pub async fn add_magnet(&self, uri: &str) -> Result<MagnetLink, CoreError> {
@@ -1582,8 +1855,21 @@ impl DcEngineHandle {
     }
 
     pub fn save_config(&self, config: AppConfig) -> Result<(), CoreError> {
+        if !config.fdcx_address.is_empty()
+            && crate::nmdc_fdcx::address_network(&config.fdcx_address).is_none()
+        {
+            return Err(CoreError::Hub("Некорректный адрес FDCX".into()));
+        }
+        if !config.fdcx_relay.is_empty()
+            && crate::nmdc_fdcx::relay_endpoint(&config.fdcx_relay).is_none()
+        {
+            return Err(CoreError::Hub(
+                "Адрес ретранслятора FDCX должен использовать NMDCS с отпечатком SHA256".into(),
+            ));
+        }
         let mut state = self.state.write();
         config.save(&self.paths.config_file)?;
+        self.transfers.set_fdcx_address(&config.fdcx_address);
         self.transfers.set_upload_slots(config.slots);
         state.config = config;
         Ok(())

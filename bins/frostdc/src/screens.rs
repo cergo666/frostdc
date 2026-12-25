@@ -236,7 +236,7 @@ fn check_layouts() {
                     let action = Rc::new(std::cell::RefCell::new(String::new()));
                     let received = action.clone();
                     ui.on_action(move |cmd, _| *received.borrow_mut() = cmd.to_string());
-                    let menu_top = 280f32.min(h as f32 - 514.);
+                    let menu_top = 280f32.min(h as f32 - 576f32.min(h as f32 - 12.) - 6.);
                     for (index, expected) in
                         ["pm", "get-list", "browse-list"].into_iter().enumerate()
                     {

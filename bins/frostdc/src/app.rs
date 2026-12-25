@@ -219,6 +219,32 @@ impl State {
         let ip = user.ip.clone();
         match command {
             "pm" => self.switch_chat(ui, &hub, &nick),
+            "pm-direct" => {
+                self.switch_chat(ui, &hub, &nick);
+                let (engine, tx) = (self.engine.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let notice = match engine.open_nmdc_private_channel(&hub, &nick).await {
+                        Ok(()) => "Запрошен прямой личный чат".into(),
+                        Err(error) => error.to_string(),
+                    };
+                    let _ = tx.send(Event::Notice(notice));
+                });
+            }
+            "fdcx-verify" => {
+                let (engine, tx) = (self.engine.clone(), self.tx.clone());
+                let pinned_hub = dc_proto::HubUrl::parse(&hub)
+                    .is_ok_and(|url| url.protocol.is_tls() && url.keyprint.is_some());
+                tokio::spawn(async move {
+                    let notice = match engine.verify_fdcx_wallet(&hub, &nick).await {
+                        Ok(address) if pinned_hub => format!("Адрес FDCX подтверждён: {address}"),
+                        Ok(address) => {
+                            format!("Участник подтвердил {address}. Отпечаток хаба не закреплён.")
+                        }
+                        Err(error) => error.to_string(),
+                    };
+                    let _ = tx.send(Event::Notice(notice));
+                });
+            }
             "mention" => {
                 self.switch_chat(ui, &hub, "");
                 ui.set_draft(format!("{}{nick}, ", ui.get_draft()).into());
@@ -421,8 +447,9 @@ impl State {
         let engine = self.engine.clone();
         let tx = self.tx.clone();
         match command {
-            "grant-slot" | "get-list" | "browse-list" | "get-avatar" | "pm" | "mention"
-            | "favorite-user" | "mute" | "nick" | "cid" | "ip" | "info" => {
+            "grant-slot" | "get-list" | "browse-list" | "get-avatar" | "pm" | "pm-direct"
+            | "mention" | "favorite-user" | "mute" | "nick" | "cid" | "ip" | "info"
+            | "fdcx-verify" => {
                 self.member_action(ui, command, value)?;
             }
             "hub-user-command" => {
@@ -455,6 +482,18 @@ impl State {
             "command-cancel" => {
                 self.pending_command = None;
                 ui.set_command_prompt_open(false);
+            }
+            "chat-magnet" => {
+                let key = chat_key(ui);
+                let uri = value.to_owned();
+                tokio::spawn(async move {
+                    let message = match engine.add_magnet_from_chat(&key.0, &key.1, &uri).await {
+                        Ok(true) => "Вложение получено через CCPM".into(),
+                        Ok(false) => "Файл в очереди".into(),
+                        Err(error) => error.to_string(),
+                    };
+                    let _ = tx.send(Event::Notice(message));
+                });
             }
             "connect" => {
                 ensure!(!value.is_empty(), "Введите адрес хаба или magnet-ссылку");
@@ -512,6 +551,50 @@ impl State {
                     "Для отправки нужны подключение и текст"
                 );
                 let key = chat_key(ui);
+                if value == "/ccpm" && !key.1.is_empty() {
+                    ui.set_draft("".into());
+                    tokio::spawn(async move {
+                        let notice = match engine.open_nmdc_private_channel(&key.0, &key.1).await {
+                            Ok(()) => "Запрошен прямой личный чат".into(),
+                            Err(error) => error.to_string(),
+                        };
+                        let _ = tx.send(Event::Notice(notice));
+                    });
+                    return Ok(());
+                }
+                if value == "/fdcx-hub" {
+                    let wallet = self
+                        .snapshot
+                        .hubs
+                        .iter()
+                        .find(|hub| hub.url == key.0)
+                        .and_then(|hub| hub.fdcx.clone())
+                        .context("Хаб не объявил адрес FDCX")?;
+                    let trust = if wallet.pinned_hub {
+                        "Отпечаток хаба закреплён."
+                    } else {
+                        "Отпечаток хаба не закреплён."
+                    };
+                    self.copy(format!(
+                        "{}\nOP_RETURN {}\nМинимум для объявления: {} FDCX\n{trust}",
+                        wallet.address, wallet.payer_tag, wallet.minimum_tip
+                    ))?;
+                    ui.set_notice(format!("Скопировано {}. {trust}", wallet.address).into());
+                    ui.set_draft("".into());
+                    return Ok(());
+                }
+                if let Some(txid) = value.strip_prefix("/fdcx-tip ") {
+                    let txid = txid.trim().to_owned();
+                    ui.set_draft("".into());
+                    tokio::spawn(async move {
+                        let notice = match engine.report_fdcx_tip(&key.0, &txid).await {
+                            Ok(()) => "Уведомление о платеже FDCX передано хабу".into(),
+                            Err(error) => error.to_string(),
+                        };
+                        let _ = tx.send(Event::Notice(notice));
+                    });
+                    return Ok(());
+                }
                 let text = value.to_owned();
                 ui.set_draft("".into());
                 tokio::spawn(async move {

@@ -296,3 +296,121 @@ async fn public_login() {
         .iter()
         .all(|h| h.connected && !h.users.is_empty()));
 }
+
+#[tokio::test]
+#[ignore = "requires two test hosts on different NATs and the same NMDC hub"]
+async fn public_dual_nat_pair() {
+    let url = std::env::var("FROSTDC_NAT_PAIR_HUB").expect("set FROSTDC_NAT_PAIR_HUB");
+    let nick = std::env::var("FROSTDC_NAT_PAIR_NICK").expect("set FROSTDC_NAT_PAIR_NICK");
+    let peer = std::env::var("FROSTDC_NAT_PAIR_PEER").expect("set FROSTDC_NAT_PAIR_PEER");
+    let role = std::env::var("FROSTDC_NAT_PAIR_ROLE").expect("set FROSTDC_NAT_PAIR_ROLE");
+    assert!(matches!(role.as_str(), "seed" | "receive"));
+    assert_ne!(nick, peer);
+    let temp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::discover(Some(temp.path()));
+    paths.ensure_dirs().unwrap();
+    let payload: Vec<_> = (0..256 * 1024).map(|i| (i / 71) as u8).collect();
+    let tth = dc_proto::merkle::compute_subtree_root(&payload).to_base32();
+    let download = temp.path().join("frost-nat-received.bin");
+    AppConfig {
+        nick,
+        description: "FrostDC NAT interoperability fixture".into(),
+        incoming_mode: dc_storage::IncomingMode::Passive,
+        enable_dht: false,
+        auto_update_geoip: false,
+        tcp_port: 0,
+        tls_port: 0,
+        udp_port: 0,
+        slots: 2,
+        ..Default::default()
+    }
+    .save(&paths.config_file)
+    .unwrap();
+    let engine = DcEngine::start(paths).await.unwrap();
+    let handle = engine.handle();
+    let fixture_name = "frost-nat-controlled.bin";
+    if role == "seed" {
+        let share = temp.path().join("share");
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join(fixture_name), &payload).unwrap();
+        handle
+            .add_share_dir("FrostNatFixture", share.to_str().unwrap())
+            .unwrap();
+        handle.refresh_share_async();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while handle.snapshot().share_bytes < payload.len() as u64 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("test file was not indexed");
+    }
+    handle.connect_hub(&url, Vec::new()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !handle.snapshot().hubs.iter().any(|hub| {
+            hub.connected
+                && hub
+                    .users
+                    .iter()
+                    .any(|user| user.nick == peer && user.tcp_active == Some(false))
+        }) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("other passive test client was not found");
+    if role == "seed" {
+        println!("NAT seed ready: {tth}");
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !handle.finished_transfers(20).iter().any(|entry| {
+                entry.direction == "upload"
+                    && entry.peer_nick.as_deref() == Some(peer.as_str())
+                    && entry.tth.as_deref() == Some(tth.as_str())
+            }) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("test peer did not receive the fixture");
+    } else {
+        let label = handle
+            .fetch_peer_filelist(&url, &peer)
+            .await
+            .expect("passive-to-passive filelist");
+        let listed = handle.loaded_filelists().into_iter().any(|(name, tree)| {
+            name == label
+                && tree
+                    .dirs
+                    .iter()
+                    .flat_map(|dir| &dir.files)
+                    .any(|file| file.name == fixture_name && file.tth == tth)
+        });
+        assert!(listed, "filelist did not contain the expected fixture");
+        handle
+            .queue_filelist_entry(
+                &label,
+                &tth,
+                download.file_name().unwrap().to_str().unwrap(),
+                payload.len() as u64,
+                Some(temp.path()),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while !download.is_file() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("queue transfer through NAT did not finish");
+        assert_eq!(std::fs::read(&download).unwrap(), payload);
+        let diagnostics = &handle.snapshot().hubs[0].diagnostics;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.contains("NMDC NAT · передача")),
+            "{diagnostics:?}"
+        );
+        println!("NAT filelist and queue transfer verified: {tth}");
+    }
+    handle.shutdown().await;
+}

@@ -84,6 +84,22 @@ impl TlsMaterial {
             .with_no_client_auth();
         Ok(TlsConnector::from(Arc::new(config)))
     }
+    pub(crate) fn nmdc_wallet_acceptor(&self, ipv6_nat: bool) -> Result<TlsAcceptor, CoreError> {
+        let config = if ipv6_nat {
+            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            ServerConfig::builder()
+        };
+        let config = config
+            .with_client_cert_verifier(Arc::new(NmdcClientCertVerifier))
+            .with_single_cert(
+                vec![CertificateDer::from(self.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone())),
+            )
+            .map_err(|error| CoreError::Tls(error.to_string()))?;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
     pub(crate) fn nat_ip6_acceptor(&self) -> Result<TlsAcceptor, CoreError> {
         let config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_no_client_auth()
@@ -253,6 +269,64 @@ impl ServerCertVerifier for KeyprintVerifier {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct NmdcClientCertVerifier;
+
+impl rustls::server::danger::ClientCertVerifier for NmdcClientCertVerifier {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        // DC peers use self-signed certificates. Proof of key possession is
+        // enforced below and FDCX matches the leaf with the advertised pin.
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        KeyprintVerifier {
+            expected_keyprint: None,
+            legacy_nmdc: true,
+        }
+        .verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        KeyprintVerifier {
+            expected_keyprint: None,
+            legacy_nmdc: true,
+        }
+        .verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        KeyprintVerifier {
+            expected_keyprint: None,
+            legacy_nmdc: true,
+        }
+        .supported_verify_schemes()
     }
 }
 

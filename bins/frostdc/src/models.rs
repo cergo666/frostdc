@@ -552,6 +552,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                         mark,
                         tone,
                         avatar_available: !u.avatar_tth.is_empty(),
+                        fdcx_available: u.fdcx.is_some(),
                         picture: state
                             .avatars
                             .get(&u.avatar_tth)

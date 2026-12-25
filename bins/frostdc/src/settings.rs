@@ -3,6 +3,8 @@ use anyhow::{ensure, Result};
 use dc_storage::{AppConfig, IncomingMode};
 
 pub fn load(ui: &MainWindow, c: &AppConfig) {
+    ui.set_fdcx_address(c.fdcx_address.clone().into());
+    ui.set_fdcx_relay(c.fdcx_relay.clone().into());
     ui.set_nick(c.nick.clone().into());
     ui.set_description(c.description.clone().into());
     ui.set_email(c.email.clone().into());
@@ -17,6 +19,8 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_ul_limit(c.max_upload_kibs.to_string().into());
     ui.set_tcp(c.tcp_port.to_string().into());
     ui.set_external_ip(c.external_ip.clone().into());
+    ui.set_external_ip6(c.external_ip6.clone().into());
+    ui.set_ip64(c.nmdc_ip64);
     ui.set_udp(c.udp_port.to_string().into());
     ui.set_tls(c.tls_port.to_string().into());
     ui.set_dht_port(c.dht_port.to_string().into());
@@ -78,6 +82,8 @@ pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
     ensure!(c.slots > 0, "Нужен хотя бы один слот отдачи");
     c.max_download_kibs = ui.get_dl_limit().parse()?;
     c.max_upload_kibs = ui.get_ul_limit().parse()?;
+    c.fdcx_address = ui.get_fdcx_address().trim().to_owned();
+    c.fdcx_relay = ui.get_fdcx_relay().trim().to_owned();
     c.tcp_port = ui.get_tcp().parse()?;
     c.udp_port = ui.get_udp().parse()?;
     c.tls_port = ui.get_tls().parse()?;
@@ -87,7 +93,23 @@ pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
         2 => IncomingMode::Passive,
         _ => IncomingMode::Upnp,
     };
-    if matches!(c.incoming_mode, IncomingMode::Direct) {
+    c.nmdc_ip64 = ui.get_ip64();
+    let ip6 = ui.get_external_ip6();
+    c.external_ip6 = ip6.trim().to_owned();
+    if c.nmdc_ip64 && !c.external_ip6.is_empty() {
+        let ip: std::net::Ipv6Addr = c
+            .external_ip6
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Укажите корректный внешний IPv6"))?;
+        ensure!(
+            !ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none(),
+            "Укажите IPv6, доступный участникам хаба"
+        );
+        c.external_ip6 = ip.to_string();
+    }
+    if matches!(c.incoming_mode, IncomingMode::Direct)
+        && (!c.nmdc_ip64 || c.external_ip6.is_empty() || !ui.get_external_ip().trim().is_empty())
+    {
         let ip = ui.get_external_ip();
         let ip: std::net::Ipv4Addr = ip
             .trim()
@@ -98,6 +120,13 @@ pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
             "Укажите адрес, доступный участникам хаба"
         );
         c.external_ip = ip.to_string();
+    }
+    if matches!(c.incoming_mode, IncomingMode::Direct)
+        && c.nmdc_ip64
+        && !c.external_ip6.is_empty()
+        && ui.get_external_ip().trim().is_empty()
+    {
+        c.external_ip.clear();
     }
     c.enable_dht = ui.get_dht();
     c.prefer_zstd = ui.get_zstd();

@@ -23,7 +23,7 @@ struct PortTests {
 #[derive(Clone)]
 pub(crate) struct NmdcUdpSearch {
     local_port: u16,
-    advertised: Arc<RwLock<Option<SocketAddr>>>,
+    advertised: Arc<RwLock<[Option<SocketAddr>; 2]>>,
     routes: Arc<RwLock<Vec<Route>>>,
     task: AbortHandle,
     port_tests: Arc<RwLock<PortTests>>,
@@ -37,7 +37,20 @@ impl NmdcUdpSearch {
         allow_private: bool,
         events: broadcast::Sender<EngineEvent>,
     ) -> std::io::Result<Self> {
-        let socket = UdpSocket::bind((bind_address, port)).await?;
+        let socket = match bind_address.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => {
+                let sock = socket2::Socket::new(
+                    socket2::Domain::IPV6,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )?;
+                sock.set_only_v6(!ip.is_unspecified())?;
+                sock.set_nonblocking(true)?;
+                sock.bind(&SocketAddr::from((ip, port)).into())?;
+                UdpSocket::from_std(sock.into())?
+            }
+            Err(_) => UdpSocket::bind((bind_address, port)).await?,
+        };
         let local_port = socket.local_addr()?.port();
         let routes = Arc::new(RwLock::new(Vec::<Route>::new()));
         let current = routes.clone();
@@ -145,11 +158,11 @@ impl NmdcUdpSearch {
     }
 
     pub(crate) fn advertise(&self, address: SocketAddr) {
-        *self.advertised.write() = Some(address);
+        self.advertised.write()[usize::from(address.is_ipv6())] = Some(address);
     }
 
-    pub(crate) fn endpoint(&self) -> Option<SocketAddr> {
-        *self.advertised.read()
+    pub(crate) fn endpoint(&self, ipv6: bool) -> Option<SocketAddr> {
+        self.advertised.read()[usize::from(ipv6)]
     }
 
     pub(crate) fn expect(

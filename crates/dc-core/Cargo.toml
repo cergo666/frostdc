@@ -35,6 +35,8 @@ zstd.workspace = true
 quick-xml.workspace = true
 x509-parser = "0.18.1"
 webpki = { version = "0.103.17", package = "rustls-webpki" }
+bech32 = "0.11.1"
+base64 = "0.22.1"
 
 [dev-dependencies]
 tempfile.workspace = true

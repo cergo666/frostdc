@@ -2,7 +2,7 @@ import { ListView, ScrollView, ComboBox, CheckBox, Palette } from "std-widgets.s
 
 export struct Entry {
     title: string, detail: string, first: string, second: string, third: string, secure-address: string,
-    picture: image, avatar-available: bool, role: string, favorite: bool, muted: bool, key: string, number: string, mark: string, selected: bool, tone: int, progress: float,
+    picture: image, avatar-available: bool, fdcx-available: bool, role: string, favorite: bool, muted: bool, key: string, number: string, mark: string, selected: bool, tone: int, progress: float,
 }
 global Ink {
     in-out property <bool> dark;
@@ -172,6 +172,10 @@ export component MainWindow inherits Window {
     in-out property <bool> overlap;
     in-out property <int> mode;
     in-out property <string> external-ip;
+    in-out property <string> external-ip6;
+    in-out property <bool> ip64;
+    in-out property <string> fdcx-address;
+    in-out property <string> fdcx-relay;
     in-out property <string> notice;
     in property <string> network;
     in property <string> stats;
@@ -446,7 +450,7 @@ export component MainWindow inherits Window {
                                     }
                                     body := Text { text: m.title; wrap: word-wrap; font-size: 13px; color: Ink.fg; }
                                 }
-                                if m.key != "": Tool { label: "В очередь"; clicked => { root.action("connect",m.key); } }
+                                if m.key != "": Tool { label: "В очередь"; clicked => { root.action("chat-magnet",m.key); } }
                             }
                         }
                     }
@@ -541,6 +545,9 @@ export component MainWindow inherits Window {
                                 Label { text: "Ник"; } Field { value <=> root.nick; }
                                 Label { text: "Описание"; } Field { value <=> root.description; }
                                 Label { text: "Электронная почта"; } Field { value <=> root.email; }
+                                Label { text: "Публичный адрес FDCX"; }
+                                Field { value <=> root.fdcx-address; hint: "Пусто, чтобы не публиковать адрес"; }
+                                if root.fdcx-address != "": Field { value <=> root.fdcx-relay; hint: "Ретранслятор FDCX · nmdcs://…?kp=SHA256/…"; }
                             }
                             if root.section == 1: VerticalLayout { spacing: 10px;
                                 Heading { text: "Входящие соединения"; }
@@ -553,6 +560,11 @@ export component MainWindow inherits Window {
                                     Label { text: "TCP"; } Field { value <=> root.tcp; }
                                     Label { text: "UDP"; } Field { value <=> root.udp; }
                                     Label { text: "TLS"; } Field { value <=> root.tls; }
+                                }
+                                CheckBox { text: "IPv4 и IPv6 через IP64"; checked <=> root.ip64; }
+                                if root.ip64 && root.mode != 2: HorizontalLayout { spacing: 10px;
+                                    Label { text: "Внешний IPv6"; }
+                                    Field { value <=> root.external-ip6; hint: "Пусто для пассивного IPv6"; }
                                 }
                                 CheckBox { text: "Использовать DHT"; checked <=> root.dht; }
                                 Label { text: "Порт DHT"; } Field { value <=> root.dht-port; }
@@ -697,7 +709,7 @@ export component MainWindow inherits Window {
         Rectangle {
             x: clamp(root.menu-x, 6px, root.width - self.width - 6px);
             y: clamp(root.menu-y, 6px, root.height - self.height - 6px);
-            width: 266px; height: 508px; background: Ink.surface;
+            width: 266px; height: min(576px, root.height - 12px); background: Ink.surface;
             border-radius: 8px; border-width: 1px; border-color: Ink.line;
             drop-shadow-blur: 14px; drop-shadow-color: #0003; drop-shadow-offset-y: 3px;
             TouchArea {}
@@ -707,11 +719,13 @@ export component MainWindow inherits Window {
                     Pair { title: root.member.title; detail: root.member.first + "  ·  " + root.member.second + (root.member.role == "op" ? "  ·  Оператор" : root.member.role == "bot" ? "  ·  Бот" : ""); }
                 }
                 Rule {}
-                if !root.command-menu: VerticalLayout { spacing: 2px;
+                if !root.command-menu: ScrollView { VerticalLayout { spacing: 2px;
                 for option in [
                     {id:"pm", label:"Личное сообщение", icon:@image-url("icons/message-square.svg")},
                     {id:"get-list", label:"Получить файллист", icon:@image-url("icons/download.svg")},
                     {id:"browse-list", label:"Просмотреть файллист", icon:@image-url("icons/folder-open.svg")},
+                    {id:"pm-direct", label:"Прямой личный чат", icon:@image-url("icons/message-square.svg")},
+                    {id:"fdcx-verify", label:"Проверить адрес FDCX", icon:@image-url("icons/info.svg")},
                     {id:"get-avatar", label:"Загрузить аватар", icon:@image-url("icons/user-round.svg")},
                     {id:"grant-slot", label:"Выдать слот на час", icon:@image-url("icons/upload.svg")},
                     {id:"hub-commands", label:"Команды хаба", icon:@image-url("icons/list-ordered.svg")},
@@ -730,13 +744,14 @@ export component MainWindow inherits Window {
                         Label { text: option.label; horizontal-stretch: 1; }
                     }
                     choose := TouchArea {
-                        enabled: (option.id != "hub-commands" || root.user-commands.length > 0) && (option.id != "grant-slot" || root.member.third != "") && (option.id != "get-avatar" || root.member.avatar-available) && (option.id != "ip" || root.member.third != "") && (option.id != "cid" || root.member.number != "");
+                        enabled: (option.id != "hub-commands" || root.user-commands.length > 0) && (option.id != "grant-slot" || root.member.third != "") && (option.id != "get-avatar" || root.member.avatar-available) && (option.id != "fdcx-verify" || root.member.fdcx-available) && (option.id != "ip" || root.member.third != "") && (option.id != "cid" || root.member.number != "");
                         mouse-cursor: pointer;
                         clicked => {
                             if option.id == "hub-commands" { root.command-menu = true; }
                             else { root.menu-open = false; root.action(option.id, root.member.key); }
                         }
                     }
+                }
                 }
                 }
                 if root.command-menu: VerticalLayout {

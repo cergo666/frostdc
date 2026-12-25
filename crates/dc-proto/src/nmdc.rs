@@ -143,6 +143,7 @@ pub struct NmdcMyInfo {
     pub share_size: u64,
     pub slots: Option<u32>,
     pub active: Option<bool>,
+    pub active_ipv6: Option<bool>,
     pub client_version: Option<String>,
 }
 
@@ -184,6 +185,7 @@ impl NmdcMyInfo {
 
         let mut slots = None;
         let mut active = None;
+        let mut active_ipv6 = None;
         let mut client_version = None;
         if tag.starts_with('<') && tag.ends_with('>') {
             let inner = &tag[1..tag.len() - 1];
@@ -191,7 +193,17 @@ impl NmdcMyInfo {
                 client_version = Some(ver.to_string());
                 for item in meta.split(',') {
                     if let Some(m) = item.strip_prefix("M:") {
-                        active = Some(m.eq_ignore_ascii_case("A"));
+                        let mut modes = m.bytes();
+                        active = modes.next().and_then(|mode| match mode {
+                            b'A' | b'a' => Some(true),
+                            b'P' | b'p' | b'5' => Some(false),
+                            _ => None,
+                        });
+                        active_ipv6 = modes.next().and_then(|mode| match mode {
+                            b'A' | b'a' => Some(true),
+                            b'P' | b'p' | b'5' => Some(false),
+                            _ => None,
+                        });
                     } else if let Some(s) = item.strip_prefix("S:") {
                         slots = s.parse::<u32>().ok();
                     }
@@ -209,6 +221,7 @@ impl NmdcMyInfo {
             share_size,
             slots,
             active,
+            active_ipv6,
             client_version,
         })
     }
