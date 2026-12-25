@@ -178,10 +178,19 @@ struct NmdcIncoming {
     stream: tokio::sync::oneshot::Sender<TcpStream>,
 }
 
+enum AdcIncomingKind {
+    Filelist,
+    Download(QueueItemRecord),
+    Ccpm {
+        hub_url: String,
+        events: tokio::sync::broadcast::Sender<crate::engine::EngineEvent>,
+    },
+}
+
 struct AdcIncoming {
     cid: String,
     peer_nick: String,
-    download: Option<QueueItemRecord>,
+    kind: AdcIncomingKind,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, CoreError>>,
     deadline: Instant,
 }
@@ -316,7 +325,38 @@ impl TransferManager {
             AdcIncoming {
                 cid: cid.to_owned(),
                 peer_nick: peer_nick.to_owned(),
-                download,
+                kind: match download {
+                    Some(item) => AdcIncomingKind::Download(item),
+                    None => AdcIncomingKind::Filelist,
+                },
+                reply,
+                deadline: now + Duration::from_secs(30),
+            },
+        );
+        receiver
+    }
+
+    pub(crate) fn expect_adc_ccpm(
+        &self,
+        token: &str,
+        cid: &str,
+        peer_nick: &str,
+        hub_url: &str,
+        events: tokio::sync::broadcast::Sender<crate::engine::EngineEvent>,
+    ) -> tokio::sync::oneshot::Receiver<Result<Vec<u8>, CoreError>> {
+        let mut pending = self.adc_incoming.lock();
+        let now = Instant::now();
+        pending.retain(|_, entry| entry.deadline > now && !entry.reply.is_closed());
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        pending.insert(
+            token.to_owned(),
+            AdcIncoming {
+                cid: cid.to_owned(),
+                peer_nick: peer_nick.to_owned(),
+                kind: AdcIncomingKind::Ccpm {
+                    hub_url: hub_url.to_owned(),
+                    events,
+                },
                 reply,
                 deadline: now + Duration::from_secs(30),
             },
@@ -653,25 +693,54 @@ impl TransferManager {
                             }
                         };
                         if let Some(entry) = matched {
-                            let result = if let Some(item) = entry.download {
-                                self.adc_download_file(
-                                    stream,
-                                    &item,
-                                    &entry.peer_nick,
-                                    is_tls,
-                                    peer_supports_zstd,
-                                    peer_supports_zlib,
-                                )
-                                .await
-                                .map(|()| Vec::new())
-                            } else {
-                                stream.write_all(b"CGET file files.xml.bz2 0 -1\n").await?;
-                                self.receive_payload(stream, b'\n', "CSND", "files.xml.bz2")
-                                    .await
-                            };
-                            let _ = entry.reply.send(result);
-                            return Ok(());
+                            match entry.kind {
+                                AdcIncomingKind::Download(item) => {
+                                    let result = self
+                                        .adc_download_file(
+                                            stream,
+                                            &item,
+                                            &entry.peer_nick,
+                                            is_tls,
+                                            peer_supports_zstd,
+                                            peer_supports_zlib,
+                                        )
+                                        .await
+                                        .map(|()| Vec::new());
+                                    let _ = entry.reply.send(result);
+                                    return Ok(());
+                                }
+                                AdcIncomingKind::Filelist => {
+                                    stream.write_all(b"CGET file files.xml.bz2 0 -1\n").await?;
+                                    let result = self
+                                        .receive_payload(stream, b'\n', "CSND", "files.xml.bz2")
+                                        .await;
+                                    let _ = entry.reply.send(result);
+                                    return Ok(());
+                                }
+                                AdcIncomingKind::Ccpm { hub_url, events } => {
+                                    let _ = entry.reply.send(Ok(Vec::new()));
+                                    return self
+                                        .serve_adc_ccpm_stream(
+                                            stream,
+                                            &hub_url,
+                                            &entry.peer_nick,
+                                            &events,
+                                        )
+                                        .await;
+                                }
+                            }
                         }
+                    }
+                }
+                AdcCommand::Msg => {
+                    let text = msg.params.first().cloned().unwrap_or_default();
+                    if !text.is_empty() {
+                        debug!("ADC direct CMSG from {peer_nick}: {} bytes", text.len());
+                    }
+                }
+                AdcCommand::Pmi => {
+                    if msg.has_flag("QU1") {
+                        return Ok(());
                     }
                 }
                 AdcCommand::Gfi => {
@@ -1704,6 +1773,84 @@ impl TransferManager {
         stream.write_all(b"CGET file files.xml.bz2 0 -1\n").await?;
         self.receive_payload(stream, b'\n', "CSND", "files.xml.bz2")
             .await
+    }
+
+    pub(crate) async fn open_adc_ccpm(
+        &self,
+        addr: SocketAddr,
+        token: &str,
+        cid: &str,
+        peer_nick: &str,
+        hub_url: &str,
+        keyprint: Option<String>,
+        events: &tokio::sync::broadcast::Sender<crate::engine::EngineEvent>,
+    ) -> Result<(), CoreError> {
+        let mut tcp = TcpStream::connect(addr).await?;
+        if let Some(keyprint) = keyprint {
+            let connector = self.tls.peer_connector(Some(keyprint))?;
+            let sni =
+                rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
+            let mut stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.ccpm_handshake_and_spawn(&mut stream, token, cid, peer_nick, hub_url, events)
+                .await?;
+            let events = events.clone();
+            let hub_url = hub_url.to_owned();
+            let peer_nick = peer_nick.to_owned();
+            tokio::spawn(async move {
+                let _ = serve_adc_ccpm_loop(&mut stream, &hub_url, &peer_nick, &events).await;
+            });
+        } else {
+            self.ccpm_handshake_and_spawn(&mut tcp, token, cid, peer_nick, hub_url, events)
+                .await?;
+            let events = events.clone();
+            let hub_url = hub_url.to_owned();
+            let peer_nick = peer_nick.to_owned();
+            tokio::spawn(async move {
+                let _ = serve_adc_ccpm_loop(&mut tcp, &hub_url, &peer_nick, &events).await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn ccpm_handshake_and_spawn<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        token: &str,
+        cid: &str,
+        _peer_nick: &str,
+        _hub_url: &str,
+        _events: &tokio::sync::broadcast::Sender<crate::engine::EngineEvent>,
+    ) -> Result<(), CoreError> {
+        stream
+            .write_all(b"CSUP ADBAS0 ADBASE ADTIGR ADCCPM\n")
+            .await?;
+        let sup = AdcMessage::parse(&read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?)?;
+        if sup.command != AdcCommand::Sup {
+            return Err(CoreError::Transfer("Ожидался CSUP".into()));
+        }
+        let mut inf = AdcMessage::new(AdcType::Client, AdcCommand::Inf);
+        inf.add_named("ID", &self.my_cid.to_base32());
+        inf.add_named("TO", token);
+        stream.write_all(inf.to_wire().as_bytes()).await?;
+        let peer_inf =
+            AdcMessage::parse(&read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?)?;
+        if peer_inf.command != AdcCommand::Inf || peer_inf.get_named("ID") != Some(cid) {
+            return Err(CoreError::Transfer("Подключился другой участник".into()));
+        }
+        Ok(())
+    }
+
+    async fn serve_adc_ccpm_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        hub_url: &str,
+        peer_nick: &str,
+        events: &tokio::sync::broadcast::Sender<crate::engine::EngineEvent>,
+    ) -> Result<(), CoreError> {
+        serve_adc_ccpm_loop(stream, hub_url, peer_nick, events).await
     }
 
     pub(crate) async fn fetch_adc_download(
@@ -2846,6 +2993,48 @@ fn nmdc_slot_error(line: &str) -> Option<CoreError> {
     Some(CoreError::Transfer(format!(
         "Все слоты участника заняты. Позиция в очереди: {position}"
     )))
+}
+
+async fn serve_adc_ccpm_loop<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    hub_url: &str,
+    peer_nick: &str,
+    events: &tokio::sync::broadcast::Sender<crate::engine::EngineEvent>,
+) -> Result<(), CoreError> {
+    loop {
+        let line = match read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await {
+            Ok(l) => l,
+            Err(_) => return Ok(()),
+        };
+        let Ok(msg) = AdcMessage::parse(&line) else {
+            continue;
+        };
+        match msg.command {
+            AdcCommand::Msg => {
+                let raw = msg.params.first().cloned().unwrap_or_default();
+                let text = if msg.has_flag("ME1") {
+                    format!("/me {raw}")
+                } else {
+                    raw
+                };
+                let _ = events.send(crate::engine::EngineEvent::Chat(crate::engine::ChatMessage {
+                    hub_url: hub_url.to_owned(),
+                    from: peer_nick.to_owned(),
+                    to: None,
+                    text,
+                    timestamp: Utc::now().timestamp(),
+                    is_pm: true,
+                    outgoing: false,
+                }));
+            }
+            AdcCommand::Pmi => {
+                if msg.has_flag("QU1") {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn adc_csta_error(msg: &AdcMessage) -> CoreError {

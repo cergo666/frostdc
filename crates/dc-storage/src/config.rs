@@ -49,6 +49,8 @@ pub enum IncomingMode {
 pub struct AppConfig {
     // Identity
     pub nick: String,
+    pub away: bool,
+    pub away_message: String,
     pub ignored_users: Vec<(String, String)>,
     pub log_public_chats: bool,
     pub log_private_chats: bool,
@@ -136,6 +138,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             nick: "FrostDCUser".to_string(),
+            away: false,
+            away_message: String::new(),
             ignored_users: Vec::new(),
             log_public_chats: false,
             log_private_chats: false,

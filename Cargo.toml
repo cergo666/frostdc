@@ -61,7 +61,6 @@ toml = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rayon = "1.10"
 walkdir = "2"
-notify = "6"
 directories = "5"
 parking_lot = "0.12"
 chrono = { version = "0.4", features = ["serde"] }

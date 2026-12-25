@@ -928,73 +928,94 @@ impl DcEngineHandle {
     pub async fn fetch_hub_image(&self, address: &str) -> Result<Vec<u8>, CoreError> {
         use std::net::IpAddr;
         let error = |message: &str| CoreError::Hublist(message.into());
-        let url =
-            reqwest::Url::parse(address).map_err(|_| error("Некорректный адрес изображения"))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| error("Адрес изображения без хоста"))?
-            .trim_matches(['[', ']']);
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url
-                .port()
-                .is_some_and(|port| !matches!((url.scheme(), port), ("http", 80) | ("https", 443)))
-        {
-            return Err(error("Недопустимый адрес изображения хаба"));
-        }
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| error("Недопустимый порт изображения"))?;
-        let addresses = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .map_err(|_| error("Хост изображения не ответил"))??;
-        let addresses: Vec<_> = addresses
-            .filter(|addr| {
-                let ip = addr.ip().to_canonical();
-                !crate::rate_limit::is_private_or_local_ip(ip)
-                    && !ip.is_multicast()
-                    && match ip {
-                        IpAddr::V4(ip) => !matches!(
-                            ip.octets(),
-                            [0, ..]
-                                | [100, 64..=127, ..]
-                                | [192, 0, 0, _]
-                                | [198, 18..=19, ..]
-                                | [240..=255, ..]
-                        ),
-                        IpAddr::V6(ip) => !ip.is_unicast_link_local(),
-                    }
-            })
-            .collect();
-        if addresses.is_empty() {
-            return Err(error("Для изображения хаба нужен публичный адрес"));
-        }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(host, &addresses)
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .map_err(|e| error(&e.to_string()))?;
-        let mut response = client
-            .get(url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| error(&e.to_string()))?;
-        const LIMIT: usize = 512 * 1024;
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| error(&e.to_string()))? {
-            if data.len() + chunk.len() > LIMIT {
-                return Err(error("Изображение хаба больше 512 КиБ"));
+        let mut current = address.to_owned();
+        for _hop in 0..=3 {
+            let url = reqwest::Url::parse(&current)
+                .map_err(|_| error("Некорректный адрес изображения"))?;
+            let host = url
+                .host_str()
+                .ok_or_else(|| error("Адрес изображения без хоста"))?
+                .trim_matches(['[', ']'])
+                .to_owned();
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url
+                    .port()
+                    .is_some_and(|port| !matches!((url.scheme(), port), ("http", 80) | ("https", 443)))
+            {
+                return Err(error("Недопустимый адрес изображения хаба"));
             }
-            data.extend_from_slice(&chunk);
+            let port = url
+                .port_or_known_default()
+                .ok_or_else(|| error("Недопустимый порт изображения"))?;
+            let addresses = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            .map_err(|_| error("Хост изображения не ответил"))??;
+            let addresses: Vec<_> = addresses
+                .filter(|addr| {
+                    let ip = addr.ip().to_canonical();
+                    !crate::rate_limit::is_private_or_local_ip(ip)
+                        && !ip.is_multicast()
+                        && match ip {
+                            IpAddr::V4(ip) => !matches!(
+                                ip.octets(),
+                                [0, ..]
+                                    | [100, 64..=127, ..]
+                                    | [192, 0, 0, _]
+                                    | [198, 18..=19, ..]
+                                    | [240..=255, ..]
+                            ),
+                            IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+                        }
+                })
+                .collect();
+            if addresses.is_empty() {
+                return Err(error("Для изображения хаба нужен публичный адрес"));
+            }
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(&host, &addresses)
+                .timeout(std::time::Duration::from_secs(8))
+                .build()
+                .map_err(|e| error(&e.to_string()))?;
+            let mut response = client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|e| error(&e.to_string()))?;
+            if response.status().is_redirection() {
+                let Some(loc) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(error("Пустое перенаправление изображения хаба"));
+                };
+                current = url
+                    .join(loc)
+                    .map_err(|_| error("Некорректное перенаправление изображения"))?
+                    .to_string();
+                continue;
+            }
+            response = response
+                .error_for_status()
+                .map_err(|e| error(&e.to_string()))?;
+            const LIMIT: usize = 2 * 1024 * 1024;
+            let mut data = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| error(&e.to_string()))? {
+                if data.len() + chunk.len() > LIMIT {
+                    return Err(error("Изображение хаба больше 2 МиБ"));
+                }
+                data.extend_from_slice(&chunk);
+            }
+            return Ok(data);
         }
-        Ok(data)
+        Err(error("Слишком много перенаправлений изображения хаба"))
     }
 
     pub fn profile_avatar_path(&self) -> std::path::PathBuf {
@@ -1144,6 +1165,8 @@ impl DcEngineHandle {
                 fdcx_relay: crate::nmdc_fdcx::relay_endpoint(&st.config.fdcx_relay),
                 ip64: st.config.nmdc_ip64,
                 chat_only: st.config.nmdc_chat_only,
+                away: st.config.away,
+                away_message: st.config.away_message.clone(),
                 url: trimmed.clone(),
                 failover_urls,
                 nick: fav
@@ -1260,11 +1283,38 @@ impl DcEngineHandle {
         }
     }
 
+    pub async fn set_away(&self, away: bool, message: String) -> Result<(), CoreError> {
+        let txs: Vec<_> = {
+            let mut st = self.state.write();
+            st.config.away = away;
+            st.config.away_message = message.clone();
+            st.config.save(&self.paths.config_file)?;
+            st.hub_txs.values().cloned().collect()
+        };
+        for tx in txs {
+            let _ = tx
+                .send(HubCommand::SetAway {
+                    away,
+                    message: message.clone(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+
     pub async fn send_hub_message(&self, hub_url: &str, text: &str) -> Result<(), CoreError> {
         let tx = self.state.read().hub_txs.get(hub_url).cloned();
         if let Some(tx) = tx {
             let command = if let Some(nick) = text.strip_prefix("/nick ") {
                 HubCommand::ChangeNick(nick.trim().to_owned())
+            } else if let Some(nick) = text.strip_prefix("/kick ") {
+                HubCommand::Kick(nick.trim().to_owned())
+            } else if let Some(rest) = text.strip_prefix("/redirect ") {
+                let mut parts = rest.splitn(3, ' ');
+                let nick = parts.next().unwrap_or("").trim().to_owned();
+                let address = parts.next().unwrap_or("").trim().to_owned();
+                let reason = parts.next().unwrap_or("Redirected").trim().to_owned();
+                HubCommand::Redirect { nick, address, reason }
             } else if let Some((target, message)) = text.strip_prefix("/mcto ").and_then(|line| line.split_once(' ')) {
                 HubCommand::MainChatTo { target: target.to_owned(), message: message.to_owned() }
             } else {

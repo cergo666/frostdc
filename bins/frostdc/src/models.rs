@@ -288,24 +288,52 @@ fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
         target_folder: String::new(),
         enabled: true,
     };
-    for f in &dir.files {
-        if !filter.is_empty() && !rule.matches(f) {
-            continue;
+    if filter.is_empty() {
+        for f in &dir.files {
+            rows.push(Entry {
+                title: f.name.clone().into(),
+                detail: f.tth.clone().into(),
+                first: format_bytes(f.size).into(),
+                key: f.tth.clone().into(),
+                number: f.size.to_string().into(),
+                mark: if f.tth.is_empty() {
+                    ""
+                } else {
+                    "Скачать"
+                }
+                .into(),
+                ..Default::default()
+            });
         }
-        rows.push(Entry {
-            title: f.name.clone().into(),
-            detail: f.tth.clone().into(),
-            first: format_bytes(f.size).into(),
-            key: f.tth.clone().into(),
-            number: f.size.to_string().into(),
-            mark: if f.tth.is_empty() {
-                ""
-            } else {
-                "Скачать"
+    } else {
+        fn collect_matches(
+            node: &dc_storage::DirectoryNode,
+            rule: &dc_core::AdlSearchRule,
+            rows: &mut Vec<Entry>,
+        ) {
+            for f in &node.files {
+                if rule.matches(f) && rows.len() < 500 {
+                    rows.push(Entry {
+                        title: f.name.clone().into(),
+                        detail: f.tth.clone().into(),
+                        first: format_bytes(f.size).into(),
+                        key: f.tth.clone().into(),
+                        number: f.size.to_string().into(),
+                        mark: if f.tth.is_empty() {
+                            ""
+                        } else {
+                            "Скачать"
+                        }
+                        .into(),
+                        ..Default::default()
+                    });
+                }
             }
-            .into(),
-            ..Default::default()
-        });
+            for child in &node.dirs {
+                collect_matches(child, rule, rows);
+            }
+        }
+        collect_matches(dir, &rule, &mut rows);
     }
     rows
 }
@@ -456,6 +484,8 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
         ));
     }
     if ui.get_page() == 6 && ui.get_section() == 8 {
+        let diag_filter = ui.get_diagnostics_filter().trim().to_lowercase();
+        let diag_dir = ui.get_diagnostics_direction();
         let records = s
             .hubs
             .iter()
@@ -466,6 +496,17 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 hub.diagnostics
                     .iter()
                     .rev()
+                    .filter(|line| {
+                        let ok_dir = match diag_dir {
+                            1 => line.contains('←'),
+                            2 => line.contains('→'),
+                            _ => true,
+                        };
+                        ok_dir
+                            && (diag_filter.is_empty()
+                                || line.to_lowercase().contains(&diag_filter)
+                                || hub.name.to_lowercase().contains(&diag_filter))
+                    })
                     .map(move |line| format!("{} · {line}", hub.name))
             })
             .collect::<Vec<_>>();

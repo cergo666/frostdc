@@ -163,9 +163,9 @@ impl State {
                     "Неподдерживаемый формат аватара"
                 );
                 let mut limits = image::Limits::default();
-                limits.max_image_width = Some(512);
-                limits.max_image_height = Some(512);
-                limits.max_alloc = Some(4 * 1024 * 1024);
+                limits.max_image_width = Some(2048);
+                limits.max_image_height = Some(2048);
+                limits.max_alloc = Some(16 * 1024 * 1024);
                 reader.limits(limits);
                 let rgba = reader.decode()?.thumbnail(96, 96).to_rgba8();
                 let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
@@ -343,7 +343,7 @@ impl State {
                 .public_hubs
                 .iter()
                 .filter(|_| ui.get_page() <= 1)
-                .take(24)
+                .take(64)
                 .map(|hub| hub.image_url.as_str());
             let next = self
                 .snapshot
@@ -362,7 +362,7 @@ impl State {
                 });
             }
         }
-        if !ui.get_auto_user_avatars() || ui.get_page() != 2 || ui.get_menu_open() {
+        if !ui.get_auto_user_avatars() || !matches!(ui.get_page(), 2 | 3) || ui.get_menu_open() {
             return;
         }
         if self.manual_peer_jobs > 0
@@ -794,7 +794,13 @@ impl State {
                 engine.save_config(c)?;
             }
             "save" => {
-                engine.save_config(settings::read(ui, engine.config())?)?;
+                let updated = settings::read(ui, engine.config())?;
+                let (away, away_message) = (updated.away, updated.away_message.clone());
+                engine.save_config(updated)?;
+                settings::load(ui, &engine.config());
+                tokio::spawn(async move {
+                    let _ = engine.set_away(away, away_message).await;
+                });
                 ui.set_notice("Настройки сохранены".into());
             }
             "reset" => {

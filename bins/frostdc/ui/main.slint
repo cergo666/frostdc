@@ -143,6 +143,9 @@ export component MainWindow inherits Window {
     in property <[string]> catalog-sources;
     in-out property <int> protocol;
     in-out property <string> diagnostics-hub;
+    in-out property <string> diagnostics-filter;
+    in-out property <int> diagnostics-direction;
+    in property <string> port-summary;
     in property <[string]> diagnostics;
     in-out property <int> sort;
     in-out property <string> user-filter;
@@ -175,6 +178,8 @@ export component MainWindow inherits Window {
     in-out property <string> external-ip6;
     in-out property <bool> ip64;
     in-out property <bool> chat-only;
+    in-out property <bool> away;
+    in-out property <string> away-message;
     in-out property <string> fdcx-address;
     in-out property <string> fdcx-relay;
     in-out property <string> notice;
@@ -546,6 +551,8 @@ export component MainWindow inherits Window {
                                 Label { text: "Ник"; } Field { value <=> root.nick; }
                                 Label { text: "Описание"; } Field { value <=> root.description; }
                                 Label { text: "Электронная почта"; } Field { value <=> root.email; }
+                                CheckBox { text: "Статус «Отошёл»"; checked <=> root.away; }
+                                if root.away: Field { value <=> root.away-message; hint: "Автоответ на личные сообщения"; }
                                 Label { text: "Публичный адрес FDCX"; }
                                 Field { value <=> root.fdcx-address; hint: "Пусто, чтобы не публиковать адрес"; }
                                 if root.fdcx-address != "": Field { value <=> root.fdcx-relay; hint: "Ретранслятор FDCX · nmdcs://…?kp=SHA256/…"; }
@@ -618,12 +625,22 @@ export component MainWindow inherits Window {
                             }
                             if root.section == 8: VerticalLayout { spacing: 10px;
                                 Heading { text: "Журнал подключений"; }
+                                if root.port-summary != "": Hint { text: root.port-summary; }
                                 CheckBox { text: "Сохранять историю общих чатов"; checked <=> root.log-public-chats; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Сохранять историю личных сообщений"; checked <=> root.log-private-chats; toggled => { root.save-layout(); } }
                                 Hint { text: "История хранится локально на этом компьютере"; }
-                                ComboBox {
-                                    model: root.targets;
-                                    selected(value) => { root.diagnostics-hub = value == "Все хабы" ? "" : value; }
+                                HorizontalLayout { spacing: 8px;
+                                    ComboBox {
+                                        model: root.targets;
+                                        selected(value) => { root.diagnostics-hub = value == "Все хабы" ? "" : value; root.action("redraw",""); }
+                                    }
+                                    ComboBox {
+                                        width: 150px;
+                                        model: ["Все", "Входящие ←", "Исходящие →"];
+                                        current-index <=> root.diagnostics-direction;
+                                        selected(_) => { root.action("redraw",""); }
+                                    }
+                                    Field { value <=> root.diagnostics-filter; hint: "Фильтр журнала"; }
                                 }
                                 Tool { label: "Проверить порты NMDC"; clicked => { root.action("probe-ports",""); } }
                                 if root.diagnostics.length == 0: Label { text: "Событий подключения пока нет"; }

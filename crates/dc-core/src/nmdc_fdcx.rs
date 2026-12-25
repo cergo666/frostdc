@@ -232,7 +232,8 @@ impl RelayRequest {
             rustls::pki_types::SubjectPublicKeyInfoDer::from(certificate.public_key().raw);
         let key = webpki::RawPublicKeyEntity::try_from(&public_key).map_err(|_| rejected())?;
         let message = relay_transcript(&self.token, &self.encoding.encode(&self.peer), address);
-        let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algorithms =
+            rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
         if !algorithms
             .mapping
             .iter()

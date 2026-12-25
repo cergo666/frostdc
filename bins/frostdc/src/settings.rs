@@ -6,6 +6,8 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_fdcx_address(c.fdcx_address.clone().into());
     ui.set_fdcx_relay(c.fdcx_relay.clone().into());
     ui.set_nick(c.nick.clone().into());
+    ui.set_away(c.away);
+    ui.set_away_message(c.away_message.clone().into());
     ui.set_description(c.description.clone().into());
     ui.set_email(c.email.clone().into());
     ui.set_detect_encoding(
@@ -30,6 +32,19 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
         IncomingMode::Direct => 1,
         IncomingMode::Passive => 2,
     });
+    let mode_label = match c.incoming_mode {
+        IncomingMode::Upnp => "UPnP",
+        IncomingMode::Direct => "Прямой",
+        IncomingMode::Passive => "Пассивный",
+    };
+    let ip4_label = if c.external_ip.is_empty() { "авто" } else { c.external_ip.as_str() };
+    ui.set_port_summary(
+        format!(
+            "Режим: {mode_label} · IPv4: {ip4_label} · TCP: {} · TLS: {} · UDP: {}",
+            c.tcp_port, c.tls_port, c.udp_port
+        )
+        .into(),
+    );
     ui.set_dht(c.enable_dht);
     ui.set_zstd(c.prefer_zstd);
     ui.set_overlap(c.overlap_chunks);
@@ -65,6 +80,8 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
 pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
     ensure!(!ui.get_nick().trim().is_empty(), "Укажите ник");
     c.nick = ui.get_nick().trim().to_owned();
+    c.away = ui.get_away();
+    c.away_message = ui.get_away_message().trim().to_owned();
     c.description = ui.get_description().to_string();
     c.email = ui.get_email().to_string();
     c.detect_nmdc_encoding = ui.get_detect_encoding();

@@ -600,3 +600,67 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn adc_away_status_and_pfsr_source_recording() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_dir, engine) = start_engine(false).await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("adc://{}", hub.local_addr().unwrap());
+        let psr_tth = hash_bytes_parallel(b"pfsr sample").root.to_base32();
+        let psr_tth_hub = psr_tth.clone();
+
+        let fixture = tokio::spawn(async move {
+            let (stream, _) = hub.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut lines = BufReader::new(rd).lines();
+
+            let _sup = lines.next_line().await.unwrap().unwrap();
+            wr.write_all(b"ISUP ADBAS0 ADBASE ADTIGR ADPFSR\n")
+                .await
+                .unwrap();
+            wr.write_all(b"ISID AAAA\n").await.unwrap();
+            let _binf = lines.next_line().await.unwrap().unwrap();
+            wr.write_all(b"BINF BBBB IDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB NIPeer\n")
+                .await
+                .unwrap();
+
+            let aw_binf = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(aw_binf, "BINF AAAA AW1");
+
+            wr.write_all(b"DMSG BBBB AAAA hello PMBBBB\n").await.unwrap();
+            let auto_reply = lines.next_line().await.unwrap().unwrap();
+            assert!(auto_reply.starts_with("DMSG AAAA BBBB Busy\\sright\\snow"));
+
+            wr.write_all(format!("DPSR BBBB AAAA TR{psr_tth_hub} SI512\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle
+            .snapshot()
+            .hubs
+            .first()
+            .is_some_and(|h| h.connected && h.users.iter().any(|u| u.nick == "Peer"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.set_away(true, "Busy right now".into()).await.unwrap();
+
+        while !handle
+            .snapshot()
+            .search_results
+            .iter()
+            .any(|r| r.tth.as_deref() == Some(&psr_tth))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        fixture.await.unwrap();
+        handle.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

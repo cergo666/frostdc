@@ -1148,3 +1148,53 @@ async fn nmdc_bzlist_legacy_filelist_roundtrip() {
         fixture.abort();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn nmdc_single_avatar_away_and_operator_commands() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine().await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", hub.local_addr().unwrap());
+        let tth = compute_subtree_root(b"single avatar").to_base32();
+        let tth_hub = tth.clone();
+
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
+            read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
+            socket.get_mut().write_all(b"$Supports Avatar|$Hello Tester|").await.unwrap();
+            read_until(&mut socket, b'|', b"$MyINFO ").await;
+            // Single-user $Avatar without trailing $$
+            socket.get_mut().write_all(format!("$Avatar Peer {tth_hub}|$MyINFO $ALL Peer <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$42$|").as_bytes()).await.unwrap();
+
+            let away_bytes = read_until(&mut socket, b'|', b"$MyINFO ").await;
+            let away_info = String::from_utf8_lossy(&away_bytes).into_owned();
+            assert!(away_info.contains("\x13$") || away_info.contains("\x03$"), "expected away bit in {away_info:?}");
+
+            socket.get_mut().write_all(b"$To: Tester From: Peer $<Peer> ping|").await.unwrap();
+            let auto_reply = read_until(&mut socket, b'|', b"$To: Peer ").await;
+            assert_eq!(auto_reply, b"$To: Peer From: Tester $<Tester> Gone fishing|");
+
+            let kick = read_until(&mut socket, b'|', b"$Kick ").await;
+            assert_eq!(kick, b"$Kick Peer|");
+            let op_move = read_until(&mut socket, b'|', b"$OpForceMove ").await;
+            assert_eq!(op_move, b"$OpForceMove $Who:Peer$Where:dchub://other:411$Msg:Rule|");
+            std::future::pending::<()>().await;
+        });
+
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle.snapshot().hubs.first().is_some_and(|h| {
+            h.connected && h.users.iter().any(|u| u.nick == "Peer" && u.avatar_tth == tth)
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.set_away(true, "Gone fishing".into()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle.send_hub_message(&url, "/kick Peer").await.unwrap();
+        handle.send_hub_message(&url, "/redirect Peer dchub://other:411 Rule").await.unwrap();
+
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
+}
