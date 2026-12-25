@@ -178,12 +178,21 @@ struct NmdcIncoming {
     stream: tokio::sync::oneshot::Sender<TcpStream>,
 }
 
+struct AdcIncoming {
+    cid: String,
+    peer_nick: String,
+    download: Option<QueueItemRecord>,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, CoreError>>,
+    deadline: Instant,
+}
+
 #[derive(Clone)]
 pub struct TransferManager {
     fdcx_address: Arc<RwLock<String>>,
     fdcx_hubs: Arc<RwLock<std::collections::HashSet<String>>>,
     profile_avatar: Arc<RwLock<Option<ProfileAvatar>>>,
     nmdc_incoming: Arc<parking_lot::Mutex<Option<NmdcIncoming>>>,
+    adc_incoming: Arc<parking_lot::Mutex<HashMap<String, AdcIncoming>>>,
     nmdc_endpoints: Arc<RwLock<[[Option<SocketAddr>; 2]; 2]>>,
     upload_slots: Arc<parking_lot::Mutex<UploadSlots>>,
     my_cid: Cid,
@@ -224,6 +233,7 @@ impl TransferManager {
             fdcx_hubs: Default::default(),
             profile_avatar: Default::default(),
             nmdc_incoming: Default::default(),
+            adc_incoming: Default::default(),
             nmdc_endpoints: Default::default(),
             upload_slots: Arc::new(parking_lot::Mutex::new(UploadSlots {
                 limit: usize::MAX,
@@ -288,6 +298,30 @@ impl TransferManager {
         let (stream, receiver) = tokio::sync::oneshot::channel();
         *pending = Some(NmdcIncoming { ip, tls, stream });
         Ok(receiver)
+    }
+
+    pub(crate) fn expect_adc(
+        &self,
+        token: &str,
+        cid: &str,
+        peer_nick: &str,
+        download: Option<QueueItemRecord>,
+    ) -> tokio::sync::oneshot::Receiver<Result<Vec<u8>, CoreError>> {
+        let mut pending = self.adc_incoming.lock();
+        let now = Instant::now();
+        pending.retain(|_, entry| entry.deadline > now && !entry.reply.is_closed());
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        pending.insert(
+            token.to_owned(),
+            AdcIncoming {
+                cid: cid.to_owned(),
+                peer_nick: peer_nick.to_owned(),
+                download,
+                reply,
+                deadline: now + Duration::from_secs(30),
+            },
+        );
+        receiver
     }
 
     pub(crate) async fn fetch_nmdc_incoming(
@@ -576,8 +610,9 @@ impl TransferManager {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let peer_supports_zstd = first_csup.contains("ADZST1");
+        let peer_supports_zlib = first_csup.contains("ADZLIG");
         stream
-            .write_all(b"CSUP ADBAS0 ADBASE ADTIGR ADZLIF ADZST1 ADMCN1\n")
+            .write_all(b"CSUP ADBAS0 ADBASE ADTIGR ADZLIG ADZST1 ADMCN1\n")
             .await?;
         let mut inf = AdcMessage::new(AdcType::Client, AdcCommand::Inf);
         inf.add_named("ID", &self.my_cid.to_base32());
@@ -597,12 +632,66 @@ impl TransferManager {
             };
             match msg.command {
                 AdcCommand::Inf => {
-                    if let Some(cid) = msg.get_named("ID").filter(|cid| cid.parse::<Cid>().is_ok())
-                    {
+                    let msg_cid = msg.get_named("ID");
+                    if let Some(cid) = msg_cid.filter(|cid| cid.parse::<Cid>().is_ok()) {
                         identity = format!("adc:{cid}:{}", peer_addr.ip());
                     }
                     if let Some(ni) = msg.get_named("NI") {
                         peer_nick = ni.to_string();
+                    }
+                    if let Some(token) = msg.get_named("TO") {
+                        let matched = {
+                            let mut pending = self.adc_incoming.lock();
+                            let ok = pending.get(token).is_some_and(|entry| {
+                                entry.deadline > Instant::now()
+                                    && msg_cid.is_some_and(|c| c == entry.cid)
+                            });
+                            if ok {
+                                pending.remove(token)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(entry) = matched {
+                            let result = if let Some(item) = entry.download {
+                                self.adc_download_file(
+                                    stream,
+                                    &item,
+                                    &entry.peer_nick,
+                                    is_tls,
+                                    peer_supports_zstd,
+                                    peer_supports_zlib,
+                                )
+                                .await
+                                .map(|()| Vec::new())
+                            } else {
+                                stream.write_all(b"CGET file files.xml.bz2 0 -1\n").await?;
+                                self.receive_payload(stream, b'\n', "CSND", "files.xml.bz2")
+                                    .await
+                            };
+                            let _ = entry.reply.send(result);
+                            return Ok(());
+                        }
+                    }
+                }
+                AdcCommand::Gfi => {
+                    let ident = msg.params.get(1).map(|s| s.as_str()).unwrap_or("");
+                    if ident.starts_with("files.xml") {
+                        let fmt = FileListFormat::from_extension(ident);
+                        let tree = build_own_filelist(&self.storage)?;
+                        let encoded = tree.encode(&self.my_cid.to_base32(), fmt)?;
+                        let hdr = format!("CSND file {ident} 0 {}\n", encoded.len());
+                        stream.write_all(hdr.as_bytes()).await?;
+                        stream.flush().await?;
+                    } else {
+                        let tth = ident.strip_prefix("TTH/").unwrap_or(ident);
+                        if let Some((_, size)) = self.lookup_file_path(tth) {
+                            let hdr = format!("CSND file TTH/{tth} 0 {size}\n");
+                            stream.write_all(hdr.as_bytes()).await?;
+                            stream.flush().await?;
+                        } else {
+                            send_not_found(stream, false).await?;
+                        }
                     }
                 }
                 AdcCommand::Get => {
@@ -935,6 +1024,17 @@ impl TransferManager {
                     }
                 }
             }
+            "list" if !is_nmdc => {
+                let tree = build_own_filelist(&self.storage)?;
+                let target_tree = find_subdir(&tree, ident).cloned().unwrap_or(tree);
+                let encoded = target_tree.encode(&self.my_cid.to_base32(), FileListFormat::Bz2)?;
+                let hdr = format!("CSND list {ident} 0 {}\n", encoded.len());
+                stream.write_all(hdr.as_bytes()).await?;
+                self.ul_limiter.consume(encoded.len()).await;
+                stream.write_all(&encoded).await?;
+                stream.flush().await?;
+                Ok(true)
+            }
             "file" if ident.starts_with("files.xml") => {
                 let fmt = FileListFormat::from_extension(ident);
                 let tree = build_own_filelist(&self.storage)?;
@@ -990,7 +1090,7 @@ impl TransferManager {
                         stream.write_all(b"$MaxedOut|").await?;
                     } else {
                         stream
-                            .write_all(b"CSTA 153 No\\sslots\\savailable\n")
+                            .write_all(b"CSTA 253 No\\sslots\\savailable\n")
                             .await?;
                     }
                     return Ok(false);
@@ -1604,6 +1704,285 @@ impl TransferManager {
         stream.write_all(b"CGET file files.xml.bz2 0 -1\n").await?;
         self.receive_payload(stream, b'\n', "CSND", "files.xml.bz2")
             .await
+    }
+
+    pub(crate) async fn fetch_adc_download(
+        &self,
+        addr: SocketAddr,
+        token: &str,
+        cid: &str,
+        peer_nick: &str,
+        item: &QueueItemRecord,
+        keyprint: Option<String>,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut tcp = TcpStream::connect(addr).await?;
+        if let Some(keyprint) = keyprint {
+            let connector = self.tls.peer_connector(Some(keyprint))?;
+            let sni =
+                rustls::pki_types::ServerName::try_from("localhost").expect("valid server name");
+            let mut stream = connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| CoreError::Tls(e.to_string()))?;
+            self.adc_handshake_and_download(&mut stream, token, cid, peer_nick, item, true)
+                .await?;
+        } else {
+            self.adc_handshake_and_download(&mut tcp, token, cid, peer_nick, item, false)
+                .await?;
+        }
+        Ok(Vec::new())
+    }
+
+    async fn adc_handshake_and_download<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        token: &str,
+        cid: &str,
+        peer_nick: &str,
+        item: &QueueItemRecord,
+        is_tls: bool,
+    ) -> Result<(), CoreError> {
+        stream
+            .write_all(b"CSUP ADBAS0 ADBASE ADTIGR ADBZIP ADZLIG ADZST1\n")
+            .await?;
+        let sup_line = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+        let sup = AdcMessage::parse(&sup_line)?;
+        if sup.command != AdcCommand::Sup {
+            return Err(CoreError::Transfer("Ожидался CSUP".into()));
+        }
+        let peer_zstd = sup.params.iter().any(|p| p == "ADZST1");
+        let peer_zlib = sup.params.iter().any(|p| p == "ADZLIG");
+        let mut inf = AdcMessage::new(AdcType::Client, AdcCommand::Inf);
+        inf.add_named("ID", &self.my_cid.to_base32());
+        inf.add_named("TO", token);
+        stream.write_all(inf.to_wire().as_bytes()).await?;
+        let peer_inf =
+            AdcMessage::parse(&read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?)?;
+        if peer_inf.command != AdcCommand::Inf || peer_inf.get_named("ID") != Some(cid) {
+            return Err(CoreError::Transfer("Подключился другой участник".into()));
+        }
+        self.adc_download_file(stream, item, peer_nick, is_tls, peer_zstd, peer_zlib)
+            .await
+    }
+
+    async fn adc_download_file<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        item: &QueueItemRecord,
+        peer_nick: &str,
+        is_tls: bool,
+        peer_zstd: bool,
+        peer_zlib: bool,
+    ) -> Result<(), CoreError> {
+        let tth = &item.tth;
+        let target_path = Path::new(&item.target_path);
+        let temp_path = if item.temp_path.is_empty() {
+            let parent = target_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            parent.join(format!(".frostdc-{tth}.adc-part"))
+        } else {
+            PathBuf::from(&item.temp_path)
+        };
+        if let Some(parent) = temp_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let compression = if peer_zstd {
+            TransferCompression::Zstd
+        } else if peer_zlib {
+            TransferCompression::Zlib
+        } else {
+            TransferCompression::None
+        };
+
+        // 1. Try TTHL for segmented/resumable download.
+        let tthl_req = format!("CGET tthl TTH/{tth} 0 -1\n");
+        stream.write_all(tthl_req.as_bytes()).await?;
+        let tthl_hdr = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+        let tthl_msg = AdcMessage::parse(&tthl_hdr)?;
+        let tree = if tthl_msg.command == AdcCommand::Snd {
+            let leaf_len = tthl_msg
+                .params
+                .get(3)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if leaf_len > 16 * 1024 * 1024 {
+                return Err(CoreError::Transfer("TTHL payload too large".into()));
+            }
+            let mut leaf_bytes = vec![0u8; leaf_len];
+            stream.read_exact(&mut leaf_bytes).await?;
+            let block_size =
+                dc_proto::merkle::calc_block_size(item.size, dc_proto::DEFAULT_MAX_LEVELS);
+            let tree = TigerTree::from_leaf_bytes(item.size, block_size, &leaf_bytes)
+                .ok_or_else(|| CoreError::Transfer("invalid TTHL leaf payload".into()))?;
+            if tree.root.to_base32() != *tth {
+                return Err(CoreError::Transfer("TTHL root mismatch".into()));
+            }
+            Some((tree, block_size))
+        } else if tthl_msg.command == AdcCommand::Sta {
+            None
+        } else {
+            return Err(CoreError::Transfer(format!(
+                "unexpected TTHL reply: {tthl_hdr}"
+            )));
+        };
+
+        let key = format!("DL:{tth}:{peer_nick}");
+        let file_name = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tth.clone());
+        let flags = format_flags(is_tls, compression, true);
+
+        if let Some((tree, block_size)) = tree {
+            let mut coord = SegmentCoordinator::new(item.size, block_size, true);
+            if !item.completed_segments.is_empty() && temp_path.exists() {
+                coord.load_bitmap(&item.completed_segments);
+            }
+            self.transfers.write().insert(
+                key.clone(),
+                TransferSnapshot {
+                    tth: tth.clone(),
+                    file_name,
+                    peer_nick: peer_nick.to_string(),
+                    direction: "download".into(),
+                    size: item.size,
+                    done_bytes: coord.completed_bytes(),
+                    speed_bps: 0,
+                    segments: coord.total_blocks,
+                    flags,
+                },
+            );
+            let mut out_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .read(true)
+                .open(&temp_path)?;
+            out_file.set_len(item.size)?;
+            let started = Instant::now();
+            while let Some(seg) = coord.assign_next(peer_nick) {
+                let flag_str = compression
+                    .flag_name()
+                    .map(|f| format!(" {f}"))
+                    .unwrap_or_default();
+                let req = format!("CGET file TTH/{tth} {} {}{flag_str}\n", seg.offset, seg.len);
+                stream.write_all(req.as_bytes()).await?;
+                let snd_hdr = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+                let snd_msg = AdcMessage::parse(&snd_hdr)?;
+                if snd_msg.command == AdcCommand::Sta {
+                    self.transfers.write().remove(&key);
+                    return Err(adc_csta_error(&snd_msg));
+                }
+                if snd_msg.command != AdcCommand::Snd {
+                    self.transfers.write().remove(&key);
+                    return Err(CoreError::Transfer(format!(
+                        "peer denied segment: {snd_hdr}"
+                    )));
+                }
+                let expected_plain_len = snd_msg
+                    .params
+                    .get(3)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(seg.len as usize);
+                let comp_mode = snd_msg
+                    .params
+                    .get(4)
+                    .map(|s| TransferCompression::from_adc_flag(s))
+                    .unwrap_or(TransferCompression::None);
+                let wire_len = snd_msg
+                    .get_named("CL")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(expected_plain_len);
+                let mut wire_buf = vec![0u8; wire_len];
+                stream.read_exact(&mut wire_buf).await?;
+                self.dl_limiter.consume(wire_len).await;
+                let plain = comp_mode.decompress(&wire_buf)?;
+                if plain.len() != expected_plain_len || !tree.verify_segment(seg.leaf_index, &plain)
+                {
+                    self.transfers.write().remove(&key);
+                    return Err(CoreError::Transfer(format!(
+                        "Merkle leaf verification failed at segment {}",
+                        seg.leaf_index
+                    )));
+                }
+                out_file.seek(SeekFrom::Start(seg.offset))?;
+                out_file.write_all(&plain)?;
+                coord.mark_completed(seg.leaf_index);
+                let done = coord.completed_bytes();
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                if let Some(snap) = self.transfers.write().get_mut(&key) {
+                    snap.done_bytes = done;
+                    snap.speed_bps = (done as f64 / elapsed) as u64;
+                }
+                let _ = self.storage.upsert_queue_item(&QueueItemRecord {
+                    tth: tth.clone(),
+                    target_path: target_path.to_string_lossy().into_owned(),
+                    temp_path: temp_path.to_string_lossy().into_owned(),
+                    size: item.size,
+                    priority: item.priority,
+                    added_at: item.added_at,
+                    completed_segments: coord.encode_bitmap(),
+                });
+            }
+            out_file.flush()?;
+            drop(out_file);
+        } else {
+            // Whole-file fallback (no TTHL)
+            let req = format!("CGET file TTH/{tth} 0 -1\n");
+            stream.write_all(req.as_bytes()).await?;
+            let snd_hdr = read_line_delimited(stream, b'\n', MAX_HEADER_BYTES).await?;
+            let snd_msg = AdcMessage::parse(&snd_hdr)?;
+            if snd_msg.command == AdcCommand::Sta {
+                return Err(adc_csta_error(&snd_msg));
+            }
+            if snd_msg.command != AdcCommand::Snd {
+                return Err(CoreError::Transfer(format!("peer denied file: {snd_hdr}")));
+            }
+            let total_len = snd_msg
+                .params
+                .get(3)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(item.size);
+            let mut hasher = dc_proto::merkle::TigerTreeHasher::for_file_size(total_len);
+            let mut out_file = tokio::fs::File::create(&temp_path).await?;
+            let mut remaining = total_len;
+            let mut buf = vec![0u8; 64 * 1024];
+            while remaining > 0 {
+                let n = remaining.min(buf.len() as u64) as usize;
+                stream.read_exact(&mut buf[..n]).await?;
+                self.dl_limiter.consume(n).await;
+                hasher.update(&buf[..n]);
+                out_file.write_all(&buf[..n]).await?;
+                remaining -= n as u64;
+            }
+            out_file.flush().await?;
+            drop(out_file);
+            if hasher.finalize().root.to_base32() != *tth {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(CoreError::Transfer("TTH mismatch on ADC download".into()));
+            }
+        }
+
+        std::fs::rename(&temp_path, target_path)?;
+        self.transfers.write().remove(&key);
+        let _ = self.storage.remove_queue_item(tth);
+        let _ = self.storage.record_finished_transfer(&FinishedTransfer {
+            id: 0,
+            direction: "download".into(),
+            tth: Some(tth.clone()),
+            path: target_path.to_string_lossy().into_owned(),
+            size: item.size,
+            peer_nick: Some(peer_nick.to_string()),
+            hub_url: None,
+            finished_at: Utc::now().timestamp(),
+        });
+        Ok(())
     }
 
     pub(crate) async fn download_nmdc_segments(
@@ -2469,6 +2848,39 @@ fn nmdc_slot_error(line: &str) -> Option<CoreError> {
     )))
 }
 
+fn adc_csta_error(msg: &AdcMessage) -> CoreError {
+    let code = msg.params.first().map(String::as_str).unwrap_or("000");
+    let desc = msg.params.get(1).map(String::as_str).unwrap_or("");
+    if matches!(code, "153" | "253") {
+        if let Some(qp) = msg.get_named("QP").and_then(|s| s.parse::<u32>().ok()) {
+            return CoreError::Transfer(format!(
+                "Все слоты участника заняты. Позиция в очереди: {qp}"
+            ));
+        }
+        return CoreError::NmdcPeerBusy;
+    }
+    if matches!(code, "151" | "251") {
+        return CoreError::Transfer("Файл не найден у участника (ADC 251)".into());
+    }
+    CoreError::Transfer(if desc.is_empty() {
+        format!("Ошибка передачи ADC {code}")
+    } else {
+        format!("ADC {code}: {desc}")
+    })
+}
+
+fn find_subdir<'a>(node: &'a DirectoryNode, path: &str) -> Option<&'a DirectoryNode> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Some(node);
+    }
+    let mut current = node;
+    for part in trimmed.split('/').filter(|p| !p.is_empty()) {
+        current = current.dirs.iter().find(|d| d.name == part)?;
+    }
+    Some(current)
+}
+
 async fn send_not_found<S: AsyncWrite + Unpin>(
     stream: &mut S,
     is_nmdc: bool,
@@ -2477,7 +2889,7 @@ async fn send_not_found<S: AsyncWrite + Unpin>(
         stream.write_all(b"$Error File Not Available|").await?;
     } else {
         stream
-            .write_all(b"CSTA 151 File\\sNot\\sAvailable\n")
+            .write_all(b"CSTA 251 File\\sNot\\sAvailable\n")
             .await?;
     }
     Ok(())

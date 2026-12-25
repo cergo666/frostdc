@@ -1,6 +1,7 @@
 //! ADC/1.0 message parser/serializer, extension flags, and `KEYP` certificate fingerprint helpers.
 
-use crate::base32::encode_base32;
+use crate::base32::{decode_base32, encode_base32};
+use crate::tiger::TigerHash;
 use crate::ProtoError;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -9,7 +10,7 @@ use std::str::FromStr;
 /// Standard feature list advertised by this client during ADC `INF` / `SUP`.
 pub const CLIENT_ADC_FEATURES: &[&str] = &[
     "BAS0", "BASE", "TIGR", "PING", "UCM0", "BLOM", "ZLIF", "ZST1", "SUDP", "MCN1", "CCPM", "DMSG",
-    "HBRI", "DHT0", "PFSR", "RTF0",
+    "HBRI", "DHT0", "PFSR", "RTF0", "SEGA", "ASCH", "NAT0", "FAIL",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +78,11 @@ pub enum AdcCommand {
     Pub,
     Psr,
     Pmi, // CCPM typing/seen notices
+    Zon, // ZLIF compression start
+    Zof, // ZLIF compression end
+    Nat, // NAT0 traversal
+    Rnt, // NAT0 reverse traversal
+    Hbr, // HBRI hub-based return inspection
     Other([u8; 3]),
 }
 
@@ -109,6 +115,11 @@ impl AdcCommand {
             b"PUB" => Self::Pub,
             b"PSR" => Self::Psr,
             b"PMI" => Self::Pmi,
+            b"ZON" => Self::Zon,
+            b"ZOF" => Self::Zof,
+            b"NAT" => Self::Nat,
+            b"RNT" => Self::Rnt,
+            b"HBR" => Self::Hbr,
             _ => Self::Other(arr),
         })
     }
@@ -134,6 +145,11 @@ impl AdcCommand {
             Self::Pub => "PUB",
             Self::Psr => "PSR",
             Self::Pmi => "PMI",
+            Self::Zon => "ZON",
+            Self::Zof => "ZOF",
+            Self::Nat => "NAT",
+            Self::Rnt => "RNT",
+            Self::Hbr => "HBR",
             Self::Other(arr) => std::str::from_utf8(arr).unwrap_or("UNK"),
         }
     }
@@ -333,6 +349,55 @@ pub fn verify_keyprint(der_cert: &[u8], expected: &str) -> bool {
     actual.eq_ignore_ascii_case(expected.trim())
 }
 
+/// Computes the ADC 1.0 `PAS` response for a `GPA` challenge:
+/// `Base32(Tiger192(password_utf8 || Base32_decode(gpa_random)))`.
+pub fn adc_gpa_password_hash(password: &str, gpa_random_base32: &str) -> Result<String, ProtoError> {
+    let raw_random = decode_base32(gpa_random_base32.trim())?;
+    let mut hasher = TigerHash::new();
+    hasher.update(password.as_bytes());
+    hasher.update(&raw_random);
+    Ok(encode_base32(&hasher.finalize()))
+}
+
+const SEGA_AUDIO: &[&str] = &["mp3", "ogg", "flac", "wav", "m4a", "aac", "wma", "opus", "ape"];
+const SEGA_COMPRESSED: &[&str] = &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "cab"];
+const SEGA_DOCUMENT: &[&str] = &["txt", "pdf", "doc", "docx", "rtf", "odt", "md", "epub", "fb2"];
+const SEGA_EXECUTABLE: &[&str] = &["exe", "msi", "bat", "cmd", "sh", "appimage", "deb", "rpm"];
+const SEGA_PICTURE: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "tiff"];
+const SEGA_VIDEO: &[&str] = &["mkv", "mp4", "avi", "mov", "wmv", "webm", "flv", "m4v", "ts"];
+
+/// Maps an ADC-EXT `SEGA` `GR` bitmask to its standard file extensions.
+pub fn sega_group_extensions(group_mask: u32) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if group_mask & 1 != 0 {
+        out.extend_from_slice(SEGA_AUDIO);
+    }
+    if group_mask & 2 != 0 {
+        out.extend_from_slice(SEGA_COMPRESSED);
+    }
+    if group_mask & 4 != 0 {
+        out.extend_from_slice(SEGA_DOCUMENT);
+    }
+    if group_mask & 8 != 0 {
+        out.extend_from_slice(SEGA_EXECUTABLE);
+    }
+    if group_mask & 16 != 0 {
+        out.extend_from_slice(SEGA_PICTURE);
+    }
+    if group_mask & 32 != 0 {
+        out.extend_from_slice(SEGA_VIDEO);
+    }
+    out
+}
+
+/// Returns `true` if `ext` (case-insensitive, without leading dot) belongs to the `SEGA` group mask.
+pub fn sega_matches_extension(group_mask: u32, ext: &str) -> bool {
+    let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+    sega_group_extensions(group_mask)
+        .into_iter()
+        .any(|candidate| candidate == lower)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +432,21 @@ mod tests {
         assert!(kp.starts_with("SHA256/"));
         assert!(verify_keyprint(fake_der, &kp.to_ascii_lowercase()));
         assert!(!verify_keyprint(b"other", &kp));
+    }
+
+    #[test]
+    fn gpa_password_hash_and_sega_groups() {
+        let random_b32 = encode_base32(&[0x11, 0x22, 0x33, 0x44]);
+        let pas = adc_gpa_password_hash("secret", &random_b32).unwrap();
+        assert_eq!(decode_base32(&pas).unwrap().len(), 24);
+        assert_ne!(
+            pas,
+            adc_gpa_password_hash("other", &random_b32).unwrap()
+        );
+        assert!(adc_gpa_password_hash("secret", "invalid!").is_err());
+
+        assert!(sega_matches_extension(1, "FLAC"));
+        assert!(sega_matches_extension(32, ".mkv"));
+        assert!(!sega_matches_extension(1, "mkv"));
     }
 }

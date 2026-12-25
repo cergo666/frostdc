@@ -10,8 +10,9 @@ use crate::transfer::TransferManager;
 use crate::CoreError;
 use chrono::Utc;
 use dc_proto::{
-    adc::CLIENT_ADC_FEATURES, decode_base32, is_extended_lock, lock_to_key, sudp_encrypt,
-    AdcCommand, AdcMessage, AdcType, Cid, HubUrl, NmdcCommand, NmdcEncoding, Pid,
+    adc::CLIENT_ADC_FEATURES, decode_base32, encode_base32, is_extended_lock, lock_to_key,
+    sega_matches_extension, sudp_encrypt, AdcCommand, AdcMessage, AdcType, Cid, HubUrl,
+    NmdcCommand, NmdcEncoding, Pid,
 };
 use dc_storage::{HashedFileRecord, ShareIndexer, Storage};
 use std::collections::HashMap;
@@ -231,8 +232,10 @@ async fn run_hub_loop(
                         run_adc_session(
                             tls_stream,
                             &cfg,
+                            &hub_url,
                             &geoip,
                             &storage,
+                            &mut routing,
                             &events,
                             &on_dht_peer,
                             &mut rx,
@@ -269,7 +272,18 @@ async fn run_hub_loop(
                 }
             }
         } else if hub_url.protocol.is_adc() {
-            run_adc_session(tcp, &cfg, &geoip, &storage, &events, &on_dht_peer, &mut rx).await
+            run_adc_session(
+                tcp,
+                &cfg,
+                &hub_url,
+                &geoip,
+                &storage,
+                &mut routing,
+                &events,
+                &on_dht_peer,
+                &mut rx,
+            )
+            .await
         } else {
             run_nmdc_session(
                 tcp,
@@ -474,6 +488,12 @@ struct NmdcRouting {
 fn nmdc_redirect(from: &HubUrl, address: &str) -> Option<String> {
     let candidate = HubUrl::parse(address.trim()).ok()?;
     (!candidate.protocol.is_adc() && (!from.protocol.is_tls() || candidate.protocol.is_tls()))
+        .then(|| candidate.normalized())
+}
+
+fn adc_redirect(from: &HubUrl, address: &str) -> Option<String> {
+    let candidate = HubUrl::parse(address.trim()).ok()?;
+    (candidate.protocol.is_adc() && (!from.protocol.is_tls() || candidate.protocol.is_tls()))
         .then(|| candidate.normalized())
 }
 
@@ -1987,11 +2007,14 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_adc_session<S>(
     mut stream: S,
     cfg: &HubConfig,
+    connected_url: &HubUrl,
     geoip: &GeoIpService,
     storage: &Storage,
+    routing: &mut NmdcRouting,
     events: &broadcast::Sender<EngineEvent>,
     on_dht_peer: &Arc<dyn Fn(Cid, String, u16) + Send + Sync>,
     rx: &mut mpsc::Receiver<HubCommand>,
@@ -2000,17 +2023,22 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let my_cid = cfg.pid.to_cid();
+    let mut own_nick = cfg.nick.clone();
     let mut sup = AdcMessage::new(AdcType::Hub, AdcCommand::Sup);
     sup.add_param("ADUCMD");
     for feat in CLIENT_ADC_FEATURES {
         sup.add_param(format!("AD{feat}"));
     }
+    report_hub_command(events, &cfg.url, true, "HSUP");
     if stream.write_all(sup.to_wire().as_bytes()).await.is_err() {
         return false;
     }
 
+    let max_pending = cfg.max_line_bytes.max(1024 * 1024);
     let mut read_buf = vec![0u8; 8192];
     let mut pending = Vec::<u8>::new();
+    let mut zlif_pipe: Option<crate::nmdc_zlib::Pipe> = None;
+    let mut hub_features = std::collections::HashSet::<String>::new();
     let mut my_sid: Option<String> = None;
     let mut users: HashMap<String, OnlineUser> = HashMap::new();
 
@@ -2055,14 +2083,52 @@ where
                         if disconnected { return false; }
                     }
                     HubCommand::Fetch { nick, identifier, download, reply } => {
-                        if download.is_some() {
-                            let _ = reply.send(Err(request_error("Эта загрузка требует NMDC")));
-                            continue;
-                        }
-                        let Some((from, (to, peer))) = my_sid.as_ref().zip(users.iter().find(|(_, u)| u.nick == nick && u.nick != cfg.nick)) else {
+                        let queue_item = match download {
+                            None => None,
+                            Some(crate::transfer::NmdcDownload::Whole(item, _)) => Some(item),
+                            Some(_) => {
+                                let _ = reply.send(Err(request_error("Этот тип загрузки требует NMDC")));
+                                continue;
+                            }
+                        };
+                        let Some((from, (to, peer))) = my_sid.as_ref().zip(users.iter().find(|(_, u)| u.nick != own_nick && (u.nick == nick || u.cid == nick))) else {
                             let _ = reply.send(Err(request_error("Участник недоступен")));
                             continue;
                         };
+                        let keyprint = peer_keyprints.get(to).cloned();
+                        let peer_v6 = peer.ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6());
+                        let active_ep = if keyprint.is_some() {
+                            cfg.transfers.nmdc_endpoint(true, peer_v6).or_else(|| cfg.transfers.nmdc_endpoint(true, false))
+                        } else {
+                            None
+                        }
+                        .or_else(|| cfg.transfers.nmdc_endpoint(false, peer_v6))
+                        .or_else(|| cfg.transfers.nmdc_endpoint(false, false));
+
+                        if let Some(ep) = active_ep {
+                            let use_tls = keyprint.is_some() && cfg.transfers.nmdc_endpoint(true, ep.is_ipv6()) == Some(ep);
+                            let proto = if use_tls { "ADCS/0.10" } else { "ADC/1.0" };
+                            let token = Pid::generate().to_base32();
+                            let rx_res = cfg.transfers.expect_adc(&token, &peer.cid, &peer.nick, queue_item);
+                            let mut ctm = AdcMessage::new(AdcType::Direct, AdcCommand::Ctm).with_from(from).with_to(to);
+                            ctm.add_param(proto);
+                            ctm.add_param(&ep.port().to_string());
+                            ctm.add_param(&token);
+                            report_hub_command(events, &cfg.url, true, "DCTM");
+                            if stream.write_all(ctm.to_wire().as_bytes()).await.is_err() {
+                                return false;
+                            }
+                            tokio::spawn(async move {
+                                let res = match tokio::time::timeout(Duration::from_secs(20), rx_res).await {
+                                    Ok(Ok(outcome)) => outcome,
+                                    Ok(Err(_)) => Err(request_error("Входящее подключение ADC отменено")),
+                                    Err(_) => Err(request_error("Участник не подключился к порту ADC")),
+                                };
+                                let _ = reply.send(res);
+                            });
+                            continue;
+                        }
+
                         if peer.tcp_active == Some(false) {
                             let _ = reply.send(Err(request_error("Участник в пассивном режиме. Для передачи нужен активный участник")));
                             continue;
@@ -2074,17 +2140,33 @@ where
                         }
                         let token = Pid::generate().to_base32();
                         let mut rcm = AdcMessage::new(AdcType::Direct, AdcCommand::Rcm).with_from(from).with_to(to);
-                        let keyprint = peer_keyprints.get(to).cloned();
                         rcm.add_param(if keyprint.is_some() { "ADCS/0.10" } else { "ADC/1.0" });
                         rcm.add_param(&token);
+                        report_hub_command(events, &cfg.url, true, "DRCM");
                         if stream.write_all(rcm.to_wire().as_bytes()).await.is_err() { return false; }
+                        let download = queue_item.map(|item| crate::transfer::NmdcDownload::Whole(item, None));
                         requests.insert(token, (PeerRequest { actm: false, nick, identifier, download, reply, deadline: Instant::now() + Duration::from_secs(30) }, keyprint));
                     }
-                    HubCommand::ChangeNick(_) | HubCommand::MainChatTo { .. } => {}
+                    HubCommand::ChangeNick(new_nick) => {
+                        let new_nick = new_nick.trim();
+                        if !new_nick.is_empty() && new_nick.len() <= 160 {
+                            if let Some(ref sid) = my_sid {
+                                let mut inf = AdcMessage::new(AdcType::Broadcast, AdcCommand::Inf).with_from(sid);
+                                inf.add_named("NI", new_nick);
+                                report_hub_command(events, &cfg.url, true, "BINF");
+                                if stream.write_all(inf.to_wire().as_bytes()).await.is_err() {
+                                    return false;
+                                }
+                                own_nick = new_nick.to_owned();
+                            }
+                        }
+                    }
+                    HubCommand::MainChatTo { .. } => {}
                     HubCommand::Say(text) => {
                         if let Some(ref sid) = my_sid {
                             let mut msg = AdcMessage::new(AdcType::Broadcast, AdcCommand::Msg).with_from(sid);
                             msg.add_param(text);
+                            report_hub_command(events, &cfg.url, true, "BMSG");
                             if stream.write_all(msg.to_wire().as_bytes()).await.is_err() {
                                 return false;
                             }
@@ -2098,11 +2180,12 @@ where
                                     .with_to(&target_sid);
                                 msg.add_param(&message);
                                 msg.add_named("PM", sid);
+                                report_hub_command(events, &cfg.url, true, "DMSG");
                                 if stream.write_all(msg.to_wire().as_bytes()).await.is_err() {
                                     return false;
                                 }
                                 let _ = events.send(EngineEvent::Chat(ChatMessage {
-                                    hub_url: cfg.url.clone(), from: cfg.nick.clone(), to: Some(target), text: message,
+                                    hub_url: cfg.url.clone(), from: own_nick.clone(), to: Some(target), text: message,
                                     timestamp: Utc::now().timestamp(), is_pm: true, outgoing: true,
                                 }));
                             }
@@ -2110,7 +2193,24 @@ where
                     }
                     HubCommand::Search { text, tth, token } => {
                         if let Some(ref sid) = my_sid {
-                            let mut msg = AdcMessage::new(AdcType::Broadcast, AdcCommand::Sch).with_from(sid);
+                            let active_udp = cfg
+                                .udp_search
+                                .as_ref()
+                                .filter(|u| u.endpoint(false).is_some() || u.endpoint(true).is_some());
+                            let mut msg = if let Some(udp) = active_udp {
+                                let key: [u8; 16] = rand::random();
+                                udp.expect_adc(&token, &cfg.url, Some(key));
+                                let mut m = AdcMessage::new(AdcType::Broadcast, AdcCommand::Sch).with_from(sid);
+                                m.add_named("KY", &encode_base32(&key));
+                                m
+                            } else {
+                                let mut m = AdcMessage::new(AdcType::Feature, AdcCommand::Sch).with_from(sid);
+                                m.features.push("+TCP4".into());
+                                if cfg.ip64 {
+                                    m.features.push("+TCP6".into());
+                                }
+                                m
+                            };
                             msg.add_named("TO", &token);
                             if let Some(h) = tth {
                                 msg.add_named("TR", &h);
@@ -2119,6 +2219,8 @@ where
                                     msg.add_named("AN", term);
                                 }
                             }
+                            let cmd_code = if msg.msg_type == AdcType::Feature { "FSCH" } else { "BSCH" };
+                            report_hub_command(events, &cfg.url, true, cmd_code);
                             if stream.write_all(msg.to_wire().as_bytes()).await.is_err() {
                                 return false;
                             }
@@ -2131,8 +2233,19 @@ where
                     Ok(0) | Err(_) => return false,
                     Ok(n) => n,
                 };
-                pending.extend_from_slice(&read_buf[..n]);
-                if pending.len() > cfg.max_line_bytes.max(1024 * 1024) {
+                if let Some(mut pipe) = zlif_pipe.take() {
+                    match pipe.decode(&read_buf[..n], &mut pending, max_pending) {
+                        Some(false) => zlif_pipe = Some(pipe),
+                        Some(true) => {}
+                        None => {
+                            warn!("ADC hub ZLIF stream exceeded max buffered bytes or failed");
+                            return false;
+                        }
+                    }
+                } else {
+                    pending.extend_from_slice(&read_buf[..n]);
+                }
+                if pending.len() > max_pending {
                     warn!("ADC hub exceeded max buffered bytes, disconnecting");
                     return false;
                 }
@@ -2142,26 +2255,209 @@ where
                     let Ok(msg) = AdcMessage::parse(line) else {
                         continue;
                     };
+                    report_hub_command(
+                        events,
+                        &cfg.url,
+                        false,
+                        &format!("{}{}", msg.msg_type.as_char(), msg.command.as_str()),
+                    );
                     match (msg.msg_type, msg.command) {
+                        (AdcType::Info | AdcType::Hub, AdcCommand::Sup) => {
+                            for feat in &msg.params {
+                                if let Some(name) = feat.strip_prefix("AD") {
+                                    hub_features.insert(name.to_owned());
+                                } else if let Some(name) = feat.strip_prefix("RM") {
+                                    hub_features.remove(name);
+                                }
+                            }
+                        }
+                        (AdcType::Info, AdcCommand::Zon) => {
+                            let mut pipe = crate::nmdc_zlib::Pipe::new();
+                            let trailing = std::mem::take(&mut pending);
+                            if trailing.is_empty() {
+                                zlif_pipe = Some(pipe);
+                            } else {
+                                match pipe.decode(&trailing, &mut pending, max_pending) {
+                                    Some(false) => zlif_pipe = Some(pipe),
+                                    Some(true) => {}
+                                    None => {
+                                        warn!("ADC hub ZLIF initial stream failed");
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        (AdcType::Info, AdcCommand::Zof) => {}
+                        (AdcType::Info, AdcCommand::Gpa) => {
+                            let Some(random) = msg.params.first() else { continue; };
+                            let same_hub = HubUrl::parse(&cfg.url)
+                                .map(|orig| orig.normalized() == connected_url.normalized())
+                                .unwrap_or(false);
+                            if cfg.password.is_empty() || !same_hub {
+                                let _ = events.send(EngineEvent::HubDiagnostic {
+                                    hub_url: cfg.url.clone(),
+                                    message: "Хаб запросил пароль (IGPA), но пароль не задан".into(),
+                                });
+                                routing.reason = Some("Требуется пароль хаба".into());
+                                return true;
+                            }
+                            match dc_proto::adc_gpa_password_hash(&cfg.password, random) {
+                                Ok(hash) => {
+                                    let mut pas = AdcMessage::new(AdcType::Hub, AdcCommand::Pas);
+                                    pas.add_param(hash);
+                                    report_hub_command(events, &cfg.url, true, "HPAS");
+                                    if stream.write_all(pas.to_wire().as_bytes()).await.is_err() {
+                                        return false;
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = events.send(EngineEvent::HubDiagnostic {
+                                        hub_url: cfg.url.clone(),
+                                        message: format!("Некорректный вызов IGPA: {error}"),
+                                    });
+                                    routing.reason = Some("Ошибка аутентификации IGPA".into());
+                                    return true;
+                                }
+                            }
+                        }
+                        (AdcType::Info, AdcCommand::Sta) => {
+                            let code_str = msg.params.first().map(String::as_str).unwrap_or("000");
+                            let code = code_str.parse::<u16>().unwrap_or(0);
+                            let severity = code / 100;
+                            let desc = msg.params.get(1).map(String::as_str).unwrap_or("");
+                            if let Some(rd) = msg.get_named("RD") {
+                                routing.redirect = adc_redirect(connected_url, rd);
+                                if routing.redirect.is_none() {
+                                    routing.reason = Some(format!("Неподдерживаемый адрес перенаправления: {rd}"));
+                                    return true;
+                                }
+                                return false;
+                            }
+                            let _ = events.send(EngineEvent::HubDiagnostic {
+                                hub_url: cfg.url.clone(),
+                                message: if desc.is_empty() {
+                                    format!("ADC {code_str}")
+                                } else {
+                                    format!("ADC {code_str}: {desc}")
+                                },
+                            });
+                            if severity >= 2 {
+                                routing.reason = Some(if desc.is_empty() {
+                                    format!("Ошибка хаба ADC {code_str}")
+                                } else {
+                                    desc.to_owned()
+                                });
+                                return true;
+                            }
+                        }
                         (AdcType::Info, AdcCommand::Sid) => {
                             if let Some(sid) = msg.params.first().cloned() {
                                 my_sid = Some(sid.clone());
+                                let shared_count = storage.shared_files().map(|f| f.len()).unwrap_or(0);
+                                let tcp4 = cfg.transfers.nmdc_endpoint(false, false).or_else(|| cfg.transfers.nmdc_endpoint(true, false));
+                                let tcp6 = cfg.transfers.nmdc_endpoint(false, true).or_else(|| cfg.transfers.nmdc_endpoint(true, true));
+                                let udp4 = cfg.udp_search.as_ref().and_then(|u| u.endpoint(false));
+                                let udp6 = cfg.udp_search.as_ref().and_then(|u| u.endpoint(true));
+
+                                let mut su = vec![
+                                    "ADC0", "ADCS", "SUDP", "NAT0", "ZST1", "ZLIF", "BLOM",
+                                    "CCPM", "HBRI", "DHT0", "PFSR", "SEGA", "ASCH", "FAIL",
+                                ];
+                                if tcp4.is_some() { su.push("TCP4"); }
+                                if tcp6.is_some() { su.push("TCP6"); }
+                                if udp4.is_some() { su.push("UDP4"); }
+                                if udp6.is_some() { su.push("UDP6"); }
+
                                 let mut inf = AdcMessage::new(AdcType::Broadcast, AdcCommand::Inf).with_from(&sid);
                                 inf.add_named("ID", &my_cid.to_base32());
                                 inf.add_named("PD", &cfg.pid.to_base32());
                                 inf.add_named("KP", cfg.transfers.keyprint());
-                                inf.add_named("NI", &cfg.nick);
+                                inf.add_named("NI", &own_nick);
                                 inf.add_named("DE", &cfg.description);
-                                inf.add_named("VE", "FrostDC/0.1");
+                                if !cfg.email.is_empty() {
+                                    inf.add_named("EM", &cfg.email);
+                                }
+                                inf.add_named("AP", "FrostDC");
+                                inf.add_named("VE", env!("CARGO_PKG_VERSION"));
                                 inf.add_named("SS", &cfg.share_bytes.to_string());
+                                inf.add_named("SF", &shared_count.to_string());
                                 inf.add_named("SL", &cfg.slots.to_string());
-                                inf.add_named("SU", "ADC0,ADCS,UDP4,ZST1,SUDP,MCN1,CCPM,DMSG,HBRI,DHT0,PFSR");
-                                let _ = stream.write_all(inf.to_wire().as_bytes()).await;
+                                inf.add_named("HN", "1");
+                                inf.add_named("HR", "0");
+                                inf.add_named("HO", "0");
+                                if let Some(addr) = tcp4 {
+                                    inf.add_named("I4", &addr.ip().to_string());
+                                }
+                                if let Some(addr) = tcp6 {
+                                    inf.add_named("I6", &addr.ip().to_string());
+                                }
+                                if let Some(addr) = udp4 {
+                                    inf.add_named("U4", &addr.port().to_string());
+                                }
+                                if let Some(addr) = udp6 {
+                                    inf.add_named("U6", &addr.port().to_string());
+                                }
+                                inf.add_named("SU", &su.join(","));
+                                report_hub_command(events, &cfg.url, true, "BINF");
+                                if stream.write_all(inf.to_wire().as_bytes()).await.is_err() {
+                                    return false;
+                                }
                                 let _ = events.send(EngineEvent::HubStatus {
                                     hub_url: cfg.url.clone(),
                                     status: "Connected (ADC)".into(),
                                     connected: true,
                                 });
+                            }
+                        }
+                        (AdcType::Info, AdcCommand::Get) if msg.params.first().map(String::as_str) == Some("blom") => {
+                            let bytes = msg.params.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                            let k = msg.get_named("BK").and_then(|s| s.parse::<u32>().ok()).unwrap_or(3);
+                            let h = msg.get_named("BH").and_then(|s| s.parse::<u32>().ok()).unwrap_or(16);
+                            if bytes > 0 && bytes <= 128 * 1024 && (1..=16).contains(&k) && (1..=64).contains(&h) {
+                                let mut bloom = dc_proto::HashBloom::new(bytes * 8, k, h);
+                                if let Ok(files) = storage.shared_files() {
+                                    for rec in files {
+                                        if let Ok(tth) = dc_proto::TthValue::from_str(&rec.tth) {
+                                            bloom.insert(&tth);
+                                        }
+                                    }
+                                }
+                                let mut snd = AdcMessage::new(AdcType::Hub, AdcCommand::Snd);
+                                snd.add_param("blom");
+                                snd.add_param("/");
+                                snd.add_param("0");
+                                snd.add_param(&bytes.to_string());
+                                report_hub_command(events, &cfg.url, true, "HSND");
+                                if stream.write_all(snd.to_wire().as_bytes()).await.is_err()
+                                    || stream.write_all(bloom.as_bytes()).await.is_err()
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                        (AdcType::Info, AdcCommand::Hbr) => {
+                            if let (Some(ip_str), Some(port), Some(token)) = (
+                                msg.get_named("I4").or_else(|| msg.get_named("I6")),
+                                msg.get_named("P4")
+                                    .or_else(|| msg.get_named("P6"))
+                                    .and_then(|s| s.parse::<u16>().ok()),
+                                msg.get_named("TO"),
+                            ) {
+                                if let Some(addr) = peer_address(ip_str, port, cfg.allow_private_peers) {
+                                    let token = token.to_owned();
+                                    tokio::spawn(async move {
+                                        if let Ok(Ok(mut s)) = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            TcpStream::connect(addr),
+                                        )
+                                        .await
+                                        {
+                                            let mut hbr = AdcMessage::new(AdcType::Hub, AdcCommand::Hbr);
+                                            hbr.add_named("TO", &token);
+                                            let _ = s.write_all(hbr.to_wire().as_bytes()).await;
+                                        }
+                                    });
+                                }
                             }
                         }
                         (AdcType::Info, AdcCommand::Cmd) => {
@@ -2187,6 +2483,39 @@ where
                                 }
                             }
                         }
+                        (AdcType::Direct, AdcCommand::Rcm) if msg.to == my_sid => {
+                            if let (Some(from_sid), Some(my_sid_val), [protocol, token, ..]) = (msg.from.as_ref(), my_sid.as_ref(), msg.params.as_slice()) {
+                                let want_tls = protocol == "ADCS/0.10";
+                                let peer_v6 = users
+                                    .get(from_sid)
+                                    .and_then(|u| u.ip.parse::<IpAddr>().ok())
+                                    .is_some_and(|ip| ip.is_ipv6());
+                                let ep = cfg
+                                    .transfers
+                                    .nmdc_endpoint(want_tls, peer_v6)
+                                    .or_else(|| cfg.transfers.nmdc_endpoint(want_tls, false));
+                                if let Some(ep) = ep {
+                                    let mut ctm = AdcMessage::new(AdcType::Direct, AdcCommand::Ctm)
+                                        .with_from(my_sid_val)
+                                        .with_to(from_sid);
+                                    ctm.add_param(protocol);
+                                    ctm.add_param(&ep.port().to_string());
+                                    ctm.add_param(token);
+                                    report_hub_command(events, &cfg.url, true, "DCTM");
+                                    if stream.write_all(ctm.to_wire().as_bytes()).await.is_err() {
+                                        return false;
+                                    }
+                                } else {
+                                    let mut sta = AdcMessage::new(AdcType::Direct, AdcCommand::Sta)
+                                        .with_from(my_sid_val)
+                                        .with_to(from_sid);
+                                    sta.add_param("240");
+                                    sta.add_param("Active TCP port unavailable");
+                                    sta.add_named("FC", "DRCM");
+                                    let _ = stream.write_all(sta.to_wire().as_bytes()).await;
+                                }
+                            }
+                        }
                         (AdcType::Direct, AdcCommand::Ctm) => {
                             if let (Some(peer), [protocol, port, token, ..]) = (msg.from.as_ref().and_then(|sid| users.get(sid)), msg.params.as_slice()) {
                                 if msg.to == my_sid && requests.get(token).is_some_and(|(r, keyprint)| r.nick == peer.nick && r.deadline > Instant::now() && !r.reply.is_closed() && protocol == if keyprint.is_some() { "ADCS/0.10" } else { "ADC/1.0" }) {
@@ -2194,11 +2523,20 @@ where
                                         if let Some((mut r, keyprint)) = requests.remove(token) {
                                             let manager = cfg.transfers.clone();
                                             let cid = peer.cid.clone();
+                                            let peer_nick = peer.nick.clone();
                                             let token = token.clone();
+                                            let download = r.download.take();
                                             tokio::spawn(async move {
                                                 tokio::select! {
                                                     _ = r.reply.closed() => {}
-                                                    result = manager.fetch_adc_list(addr, &token, &cid, keyprint) => { let _ = r.reply.send(result); }
+                                                    result = async {
+                                                        match download {
+                                                            Some(crate::transfer::NmdcDownload::Whole(item, _)) => {
+                                                                manager.fetch_adc_download(addr, &token, &cid, &peer_nick, &item, keyprint).await
+                                                            }
+                                                            _ => manager.fetch_adc_list(addr, &token, &cid, keyprint).await,
+                                                        }
+                                                    } => { let _ = r.reply.send(result); }
                                                 }
                                             });
                                         }
@@ -2214,30 +2552,65 @@ where
                                     name: name.to_string(),
                                 });
                             }
+                            if let Some(topic) = msg.get_named("DE").filter(|s| !s.is_empty()) {
+                                let _ = events.send(EngineEvent::HubDiagnostic {
+                                    hub_url: cfg.url.clone(),
+                                    message: format!("Тема хаба: {topic}"),
+                                });
+                            }
+                            if let Some(fo) = msg.get_named("FO") {
+                                let mut unique = std::collections::HashSet::new();
+                                routing.alternates = Some(
+                                    fo.split(',')
+                                        .filter_map(|addr| adc_redirect(connected_url, addr))
+                                        .filter(|url| unique.insert(url.clone()))
+                                        .take(8)
+                                        .collect(),
+                                );
+                            }
                         }
                         (AdcType::Broadcast, AdcCommand::Inf) => {
                             if let Some(ref sid) = msg.from {
                                 if let Some(kp) = msg.get_named("KP") {
-                                    if kp.is_empty() { peer_keyprints.remove(sid); }
-                                    else if kp.starts_with("SHA256/") { peer_keyprints.insert(sid.clone(), kp.to_owned()); }
+                                    if kp.is_empty() {
+                                        peer_keyprints.remove(sid);
+                                    } else if kp.starts_with("SHA256/") {
+                                        peer_keyprints.insert(sid.clone(), kp.to_owned());
+                                    }
                                 }
                                 let entry = users.entry(sid.clone()).or_insert_with(|| OnlineUser {
                                     sid: Some(sid.clone()),
                                     ..Default::default()
                                 });
                                 if let Some(v) = msg.get_named("NI") { entry.nick = v.to_string(); }
-                                if let Some(v) = msg.get_named("SU") { entry.tcp_active = Some(v.split(',').any(|feature| matches!(feature, "TCP4" | "TCP6"))); }
+                                if let Some(v) = msg.get_named("EM") { entry.email = v.to_string(); }
+                                if let Some(v) = msg.get_named("DE") { entry.description = v.to_string(); }
+                                if let Some(ap) = msg.get_named("AP") {
+                                    let ve = msg.get_named("VE").unwrap_or("");
+                                    entry.client = if ve.is_empty() { ap.to_string() } else { format!("{ap} {ve}") };
+                                } else if let Some(ve) = msg.get_named("VE") {
+                                    entry.client = ve.to_string();
+                                }
+                                if let Some(v) = msg.get_named("SU") {
+                                    entry.tcp_active = Some(v.split(',').any(|feature| matches!(feature, "TCP4" | "TCP6")));
+                                    entry.peer_tls = v.split(',').any(|feature| feature == "ADCS")
+                                        || peer_keyprints.contains_key(sid);
+                                } else if peer_keyprints.contains_key(sid) {
+                                    entry.peer_tls = true;
+                                }
                                 if let Some(v) = msg.get_named("ID") { entry.cid = v.to_string(); }
-                                if let Some(flags) = msg.get_named("CT").and_then(|v|v.parse::<u32>().ok()) {
+                                if let Some(flags) = msg.get_named("CT").and_then(|v| v.parse::<u32>().ok()) {
                                     entry.is_bot = flags & 1 != 0;
                                     entry.is_op = flags & (4 | 8 | 16) != 0;
                                 }
-                                if let Some(v) = msg.get_named("DE") { entry.description = v.to_string(); }
                                 if let Some(v) = msg.get_named("SS") { entry.share_bytes = v.parse().unwrap_or(0); }
                                 if let Some(v) = msg.get_named("SL") { entry.slots = v.parse().unwrap_or(0); }
                                 if let Some(ip) = msg.get_named("I4").or_else(|| msg.get_named("I6")) {
                                     entry.ip = ip.to_string();
-                                    if let Some(c) = geoip.lookup_str(ip) {
+                                    if ip.is_empty() {
+                                        entry.country.clear();
+                                        entry.flag.clear();
+                                    } else if let Some(c) = geoip.lookup_str(ip) {
                                         entry.country = c.iso_code;
                                         entry.flag = c.flag;
                                     }
@@ -2261,6 +2634,26 @@ where
                         }
                         (AdcType::Info, AdcCommand::Qui) => {
                             if let Some(sid) = msg.params.first() {
+                                if Some(sid) == my_sid.as_ref() {
+                                    if let Some(rd) = msg.get_named("RD") {
+                                        routing.redirect = adc_redirect(connected_url, rd);
+                                        if routing.redirect.is_none() {
+                                            routing.reason = Some(format!("Неподдерживаемый адрес перенаправления: {rd}"));
+                                            return true;
+                                        }
+                                        return false;
+                                    }
+                                    let reason = msg
+                                        .get_named("MS")
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| "Отключено хабом (IQUI)".into());
+                                    let _ = events.send(EngineEvent::HubDiagnostic {
+                                        hub_url: cfg.url.clone(),
+                                        message: reason.clone(),
+                                    });
+                                    routing.reason = Some(reason);
+                                    return true;
+                                }
                                 peer_keyprints.remove(sid);
                                 users.remove(sid);
                                 let _ = events.send(EngineEvent::UsersUpdated {
@@ -2269,6 +2662,19 @@ where
                                 });
                             }
                         }
+                        (AdcType::Info, AdcCommand::Msg) => {
+                            let text = msg.params.first().cloned().unwrap_or_default();
+                            let ts = msg.get_named("TS").and_then(|s| s.parse::<i64>().ok()).unwrap_or_else(|| Utc::now().timestamp());
+                            let _ = events.send(EngineEvent::Chat(ChatMessage {
+                                hub_url: cfg.url.clone(),
+                                from: "Hub".into(),
+                                to: None,
+                                text,
+                                timestamp: ts,
+                                is_pm: false,
+                                outgoing: false,
+                            }));
+                        }
                         (AdcType::Broadcast, AdcCommand::Msg) => {
                             let from = msg
                                 .from
@@ -2276,31 +2682,48 @@ where
                                 .and_then(|s| users.get(s))
                                 .map(|u| u.nick.clone())
                                 .unwrap_or_default();
-                            let text = msg.params.first().cloned().unwrap_or_default();
+                            let raw_text = msg.params.first().cloned().unwrap_or_default();
+                            let text = if msg.has_flag("ME1") {
+                                format!("/me {raw_text}")
+                            } else {
+                                raw_text
+                            };
+                            let ts = msg.get_named("TS").and_then(|s| s.parse::<i64>().ok()).unwrap_or_else(|| Utc::now().timestamp());
                             let _ = events.send(EngineEvent::Chat(ChatMessage {
                                 hub_url: cfg.url.clone(),
                                 from,
                                 to: None,
                                 text,
-                                timestamp: Utc::now().timestamp(),
-                                is_pm: false, outgoing: false,
+                                timestamp: ts,
+                                is_pm: false,
+                                outgoing: false,
                             }));
                         }
-                        (AdcType::Direct, AdcCommand::Msg) => {
+                        (AdcType::Direct | AdcType::Echo, AdcCommand::Msg) => {
+                            if msg.msg_type == AdcType::Echo && msg.from == my_sid {
+                                continue;
+                            }
                             let from = msg
                                 .from
                                 .as_deref()
                                 .and_then(|s| users.get(s))
                                 .map(|u| u.nick.clone())
                                 .unwrap_or_default();
-                            let text = msg.params.first().cloned().unwrap_or_default();
+                            let raw_text = msg.params.first().cloned().unwrap_or_default();
+                            let text = if msg.has_flag("ME1") {
+                                format!("/me {raw_text}")
+                            } else {
+                                raw_text
+                            };
+                            let ts = msg.get_named("TS").and_then(|s| s.parse::<i64>().ok()).unwrap_or_else(|| Utc::now().timestamp());
                             let _ = events.send(EngineEvent::Chat(ChatMessage {
                                 hub_url: cfg.url.clone(),
                                 from,
-                                to: Some(cfg.nick.clone()),
+                                to: Some(own_nick.clone()),
                                 text,
-                                timestamp: Utc::now().timestamp(),
-                                is_pm: true, outgoing: false,
+                                timestamp: ts,
+                                is_pm: true,
+                                outgoing: false,
                             }));
                         }
                         (AdcType::Broadcast, AdcCommand::Sch)
@@ -2324,11 +2747,12 @@ where
                                     .file_name()
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| rec.path.clone());
-                                if let (Some(req_user), Some(ref key16)) = (requester, sudp_key) {
+                                if let Some(req_user) = requester {
                                     if let Ok(ip) = req_user.ip.parse::<IpAddr>() {
                                         if cfg.allow_private_peers || !is_private_or_local_ip(ip) {
-                                            if let Some(u4) = msg
+                                            if let Some(udp_port) = msg
                                                 .get_named("U4")
+                                                .or_else(|| msg.get_named("U6"))
                                                 .and_then(|s| s.parse::<u16>().ok())
                                             {
                                                 let mut ures =
@@ -2341,14 +2765,17 @@ where
                                                 if !token.is_empty() {
                                                     ures.add_named("TO", token);
                                                 }
-                                                let payload = sudp_encrypt(
-                                                    key16,
-                                                    ures.to_wire().as_bytes(),
-                                                );
-                                                if let Ok(udp) = UdpSocket::bind("0.0.0.0:0").await
+                                                let wire = ures.to_wire();
+                                                let payload = if let Some(ref key16) = sudp_key {
+                                                    sudp_encrypt(key16, wire.as_bytes())
+                                                } else {
+                                                    wire.into_bytes()
+                                                };
+                                                let bind_addr = if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                                                if let Ok(udp) = UdpSocket::bind(bind_addr).await
                                                 {
                                                     let _ = udp
-                                                        .send_to(&payload, SocketAddr::new(ip, u4))
+                                                        .send_to(&payload, SocketAddr::new(ip, udp_port))
                                                         .await;
                                                 }
                                                 continue;
@@ -2366,6 +2793,7 @@ where
                                 if !token.is_empty() {
                                     dres.add_named("TO", token);
                                 }
+                                report_hub_command(events, &cfg.url, true, "DRES");
                                 let _ = stream.write_all(dres.to_wire().as_bytes()).await;
                             }
                         }
@@ -2373,9 +2801,10 @@ where
                         | (AdcType::Broadcast, AdcCommand::Res) => {
                             let from_user = msg.from.as_deref().and_then(|s| users.get(s));
                             let file_path = msg.get_named("FN").unwrap_or_default().to_string();
+                            let is_dir = file_path.ends_with('/');
                             let file_name = file_path
                                 .rsplit(['/', '\\'])
-                                .next()
+                                .find(|s| !s.is_empty())
                                 .unwrap_or(&file_path)
                                 .to_string();
                             let size = msg.get_named("SI").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -2388,7 +2817,7 @@ where
                                 file_path,
                                 file_name,
                                 size,
-                                is_dir: false,
+                                is_dir,
                                 tth,
                                 free_slots,
                                 total_slots: free_slots,
@@ -2458,6 +2887,9 @@ fn match_adc_search(storage: &Storage, msg: &AdcMessage) -> Vec<HashedFileRecord
         hits.truncate(10);
         return hits;
     }
+    if msg.get_named("TY") == Some("2") {
+        return Vec::new();
+    }
     let terms: Vec<String> = msg
         .get_named_all("AN")
         .map(|s| s.to_ascii_lowercase())
@@ -2466,9 +2898,28 @@ fn match_adc_search(storage: &Storage, msg: &AdcMessage) -> Vec<HashedFileRecord
         .get_named_all("NO")
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let exts: Vec<String> = msg
+        .get_named_all("EX")
+        .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
+        .collect();
+    let group_mask = msg
+        .get_named("GR")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&m| m > 0);
+    let exact_size = msg.get_named("EQ").and_then(|s| s.parse::<u64>().ok());
     let min_size = msg.get_named("GE").and_then(|s| s.parse::<u64>().ok());
     let max_size = msg.get_named("LE").and_then(|s| s.parse::<u64>().ok());
-    if terms.is_empty() {
+    let regex = msg
+        .get_named("RX")
+        .filter(|pat| !pat.is_empty() && pat.len() <= 128)
+        .and_then(|pat| {
+            regex::RegexBuilder::new(pat)
+                .case_insensitive(true)
+                .size_limit(64 * 1024)
+                .build()
+                .ok()
+        });
+    if terms.is_empty() && regex.is_none() && exts.is_empty() && group_mask.is_none() {
         return Vec::new();
     }
     storage
@@ -2477,11 +2928,19 @@ fn match_adc_search(storage: &Storage, msg: &AdcMessage) -> Vec<HashedFileRecord
         .into_iter()
         .filter(|rec| {
             let lower = rec.path.to_ascii_lowercase();
+            let file_ext = std::path::Path::new(&lower)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
             let ok_terms = terms.iter().all(|t| lower.contains(t));
             let ok_no = !excludes.iter().any(|e| lower.contains(e));
+            let ok_ext = exts.is_empty() || exts.iter().any(|e| e == file_ext);
+            let ok_group = group_mask.is_none_or(|mask| sega_matches_extension(mask, file_ext));
+            let ok_eq = exact_size.is_none_or(|s| rec.size == s);
             let ok_min = min_size.is_none_or(|m| rec.size >= m);
             let ok_max = max_size.is_none_or(|m| rec.size <= m);
-            ok_terms && ok_no && ok_min && ok_max
+            let ok_rx = regex.as_ref().is_none_or(|re| re.is_match(&rec.path));
+            ok_terms && ok_no && ok_ext && ok_group && ok_eq && ok_min && ok_max && ok_rx
         })
         .take(10)
         .collect()

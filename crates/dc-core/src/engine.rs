@@ -186,26 +186,29 @@ pub enum EngineEvent {
     },
 }
 
-fn nmdc_queue_source(result: &SearchResultItem) -> Option<dc_storage::QueueSourceRecord> {
-    if result.is_dir
-        || result.nick.is_empty()
-        || result.source_kind != "Hub"
-        || dc_proto::HubUrl::parse(&result.hub_url)
-            .ok()?
-            .protocol
-            .is_adc()
-    {
+fn queue_source(result: &SearchResultItem) -> Option<dc_storage::QueueSourceRecord> {
+    if result.is_dir || result.nick.is_empty() || result.source_kind != "Hub" {
         return None;
     }
+    let hub_url = dc_proto::HubUrl::parse(&result.hub_url).ok()?;
     let tth = result
         .tth
         .as_deref()?
         .parse::<dc_proto::TthValue>()
         .ok()?
         .to_base32();
+    let cid = if hub_url.protocol.is_adc() {
+        if result.cid.is_empty() {
+            result.nick.clone()
+        } else {
+            result.cid.clone()
+        }
+    } else {
+        Cid::from_nmdc_nick(&result.nick, &result.hub_url).to_base32()
+    };
     Some(dc_storage::QueueSourceRecord {
         tth,
-        cid: Cid::from_nmdc_nick(&result.nick, &result.hub_url).to_base32(),
+        cid,
         nick: result.nick.clone(),
         hub_url: result.hub_url.clone(),
     })
@@ -513,7 +516,7 @@ impl DcEngine {
                         }
                     }
                     Ok(EngineEvent::SearchResult(item)) => {
-                        if let Some(source) = nmdc_queue_source(&item) {
+                        if let Some(source) = queue_source(&item) {
                             let _ = source_storage.add_queue_source(&source);
                         }
 
@@ -637,7 +640,7 @@ impl DcEngine {
         }
 
         let worker = handle.clone();
-        let task = tokio::spawn(async move { worker.run_nmdc_queue().await });
+        let task = tokio::spawn(async move { worker.run_download_queue().await });
         *handle.queue_task.write() = Some(task.abort_handle());
         Ok(Self { handle })
     }
@@ -718,7 +721,7 @@ impl DcEngineHandle {
         .map_err(|_| CoreError::Transfer("Участник не ответил за 30 секунд".into()))?
     }
 
-    async fn run_nmdc_queue(&self) {
+    async fn run_download_queue(&self) {
         use std::time::{Duration, Instant};
         let mut retry = HashMap::new();
         let mut segment_fallback = std::collections::HashSet::new();
@@ -737,10 +740,7 @@ impl DcEngineHandle {
                 state
                     .hub_txs
                     .iter()
-                    .filter(|(url, _)| {
-                        state.hubs.get(*url).is_some_and(|hub| hub.connected)
-                            && dc_proto::HubUrl::parse(url).is_ok_and(|url| !url.protocol.is_adc())
-                    })
+                    .filter(|(url, _)| state.hubs.get(*url).is_some_and(|hub| hub.connected))
                     .map(|(url, tx)| (url.clone(), tx.clone()))
                     .collect()
             };
@@ -768,10 +768,14 @@ impl DcEngineHandle {
                     .collect();
                 if item.size > crate::transfer::NMDC_SEGMENT_BYTES {
                     if let [first, second, ..] = eligible.as_slice() {
+                        let both_nmdc = dc_proto::HubUrl::parse(&first.hub_url)
+                            .is_ok_and(|u| !u.protocol.is_adc())
+                            && dc_proto::HubUrl::parse(&second.hub_url)
+                                .is_ok_and(|u| !u.protocol.is_adc());
                         let target = Path::new(&item.target_path);
                         let parent = target.parent().unwrap_or_else(|| Path::new("."));
                         let staged = parent.join(format!(".frostdc-{}.nmdc-part", item.tth));
-                        if !segment_fallback.contains(&item.tth) && !staged.exists() {
+                        if both_nmdc && !segment_fallback.contains(&item.tth) && !staged.exists() {
                             let sources = [
                                 (first.clone(), hubs[&first.hub_url].clone()),
                                 (second.clone(), hubs[&second.hub_url].clone()),
@@ -1613,7 +1617,7 @@ impl DcEngineHandle {
             .search_results
             .iter()
             .filter(|result| result.tth.as_deref() == Some(tth.as_str()))
-            .filter_map(nmdc_queue_source)
+            .filter_map(queue_source)
             .collect();
         for source in sources {
             self.storage.add_queue_source(&source)?;

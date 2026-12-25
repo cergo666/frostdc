@@ -1,5 +1,5 @@
 use crate::{EngineEvent, SearchResultItem};
-use dc_proto::{HubUrl, NmdcCommand, NmdcEncoding};
+use dc_proto::{sudp_decrypt, AdcCommand, AdcMessage, AdcType, HubUrl, NmdcCommand, NmdcEncoding};
 use parking_lot::RwLock;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -14,6 +14,13 @@ struct Route {
     until: Instant,
 }
 
+struct AdcRoute {
+    token: String,
+    hub: String,
+    sudp_key: Option<[u8; 16]>,
+    until: Instant,
+}
+
 #[derive(Default)]
 struct PortTests {
     received: Vec<(std::net::IpAddr, String, Instant)>,
@@ -25,6 +32,7 @@ pub(crate) struct NmdcUdpSearch {
     local_port: u16,
     advertised: Arc<RwLock<[Option<SocketAddr>; 2]>>,
     routes: Arc<RwLock<Vec<Route>>>,
+    adc_routes: Arc<RwLock<Vec<AdcRoute>>>,
     task: AbortHandle,
     port_tests: Arc<RwLock<PortTests>>,
     events: broadcast::Sender<EngineEvent>,
@@ -53,7 +61,9 @@ impl NmdcUdpSearch {
         };
         let local_port = socket.local_addr()?.port();
         let routes = Arc::new(RwLock::new(Vec::<Route>::new()));
+        let adc_routes = Arc::new(RwLock::new(Vec::<AdcRoute>::new()));
         let current = routes.clone();
+        let current_adc = adc_routes.clone();
         let port_tests = Arc::new(RwLock::new(PortTests::default()));
         let observations = port_tests.clone();
         let receiver_events = events.clone();
@@ -76,6 +86,9 @@ impl NmdcUdpSearch {
                 }
                 let frame = &buffer[..length];
                 let Some(frame) = frame.strip_suffix(b"|") else {
+                    if let Some(result) = parse_adc_udp_result(frame, &current_adc.read()) {
+                        let _ = receiver_events.send(EngineEvent::SearchResult(result));
+                    }
                     continue;
                 };
                 if let Some(token) = frame
@@ -147,6 +160,7 @@ impl NmdcUdpSearch {
             local_port,
             advertised: Default::default(),
             routes,
+            adc_routes,
             task,
             port_tests,
             events,
@@ -183,6 +197,21 @@ impl NmdcUdpSearch {
             hostname: hostname.to_owned(),
             encoding: encoding.clone(),
             until: Instant::now() + Duration::from_secs(30),
+        });
+    }
+
+    pub(crate) fn expect_adc(&self, token: &str, hub: &str, sudp_key: Option<[u8; 16]>) {
+        let mut routes = self.adc_routes.write();
+        let now = Instant::now();
+        routes.retain(|route| route.until > now && route.token != token);
+        if routes.len() >= 128 {
+            routes.remove(0);
+        }
+        routes.push(AdcRoute {
+            token: token.to_owned(),
+            hub: hub.to_owned(),
+            sudp_key,
+            until: now + Duration::from_secs(30),
         });
     }
 
@@ -261,6 +290,61 @@ pub(crate) fn parse_result(command: NmdcCommand, hub: &str) -> Option<SearchResu
         tth,
         free_slots,
         total_slots,
+        source_kind: "Hub".into(),
+    })
+}
+
+fn parse_adc_udp_result(packet: &[u8], routes: &[AdcRoute]) -> Option<SearchResultItem> {
+    let now = Instant::now();
+    let (msg, hub) = if packet.starts_with(b"URES ") {
+        let text = std::str::from_utf8(packet).ok()?;
+        let msg = AdcMessage::parse(text).ok()?;
+        let token = msg.get_named("TO")?;
+        let route = routes.iter().find(|r| r.until > now && r.token == token)?;
+        (msg, route.hub.clone())
+    } else {
+        let mut matched = None;
+        for route in routes.iter().filter(|r| r.until > now) {
+            let Some(key) = route.sudp_key else { continue; };
+            if let Ok(plain) = sudp_decrypt(&key, packet) {
+                if let Ok(text) = std::str::from_utf8(&plain) {
+                    if let Ok(msg) = AdcMessage::parse(text) {
+                        if msg.get_named("TO").is_none_or(|to| to == route.token) {
+                            matched = Some((msg, route.hub.clone()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        matched?
+    };
+
+    if msg.msg_type != AdcType::Udp || msg.command != AdcCommand::Res {
+        return None;
+    }
+    let cid = msg.params.first().cloned().unwrap_or_default();
+    let file_path = msg.get_named("FN").unwrap_or_default().to_owned();
+    let file_name = file_path
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(&file_path)
+        .to_owned();
+    let size = msg.get_named("SI").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let free_slots = msg.get_named("SL").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let tth = msg.get_named("TR").map(str::to_owned);
+    let is_dir = file_path.ends_with('/');
+    Some(SearchResultItem {
+        nick: cid.clone(),
+        cid,
+        hub_url: hub,
+        file_path,
+        file_name,
+        size,
+        is_dir,
+        tth,
+        free_slots,
+        total_slots: free_slots,
         source_kind: "Hub".into(),
     })
 }
