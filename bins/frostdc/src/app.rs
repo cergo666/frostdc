@@ -50,7 +50,7 @@ pub struct State {
     attempted_avatars: std::collections::HashSet<String>,
     image_pending: bool,
     manual_peer_jobs: usize,
-    avatar_job: Option<tokio::task::JoinHandle<()>>,
+    avatar_jobs: usize,
     pub muted: std::collections::HashSet<Chat>,
     pub pinned_pm: std::collections::HashSet<Chat>,
     pub closed_pm: HashMap<Chat, i64>,
@@ -166,7 +166,7 @@ impl State {
                 }
             }
             Event::AutoAvatar(image) => {
-                self.avatar_job = None;
+                self.avatar_jobs = self.avatar_jobs.saturating_sub(1);
                 if let Some((key, bytes)) = image {
                     let _ = self.event(ui, Event::Avatar(key, bytes, false));
                 }
@@ -293,9 +293,6 @@ impl State {
             }
             "get-list" | "browse-list" | "get-avatar" => {
                 let hash = user.avatar_tth.clone();
-                if let Some(task) = self.avatar_job.take() {
-                    task.abort();
-                }
 
                 let engine = self.engine.clone();
                 let tx = self.tx.clone();
@@ -400,42 +397,58 @@ impl State {
         if !ui.get_auto_user_avatars() || !matches!(ui.get_page(), 2 | 3) || ui.get_menu_open() {
             return;
         }
-        if self.manual_peer_jobs > 0
-            || self.avatar_job.is_some()
-            || self.attempted_avatars.len() >= 128
-        {
-            return;
-        }
         let Some(hub) = self
             .snapshot
             .hubs
             .iter()
             .find(|hub| hub.url == ui.get_hub().as_str() && hub.connected)
+            .cloned()
         else {
             return;
         };
-        let next = hub
-            .messages
+        let cached: Vec<(String, Vec<u8>)> = hub
+            .users
             .iter()
-            .rev()
-            .take(32)
-            .filter_map(|msg| hub.users.iter().find(|u| u.nick == msg.from))
-            .chain(
-                hub.users
-                    .iter()
-                    .filter(|u| !u.avatar_tth.is_empty())
-                    .take(28),
-            )
-            .find(|u| {
+            .filter(|u| {
                 !u.avatar_tth.is_empty()
-                    && !self.attempted_avatars.contains(&u.avatar_tth)
                     && !self.avatars.contains_key(&u.avatar_tth)
-            });
-        if let Some(user) = next {
+                    && !self.attempted_avatars.contains(&u.avatar_tth)
+            })
+            .take(32)
+            .filter_map(|u| {
+                let bytes = self.engine.cached_avatar_bytes(&u.avatar_tth)?;
+                Some((u.avatar_tth.clone(), bytes))
+            })
+            .collect();
+        for (hash, bytes) in cached {
+            self.attempted_avatars.insert(hash.clone());
+            let _ = self.event(ui, Event::Avatar(hash, bytes, false));
+        }
+
+        if self.manual_peer_jobs > 0 || self.attempted_avatars.len() >= 512 {
+            return;
+        }
+        while self.avatar_jobs < 4 {
+            let next = hub
+                .messages
+                .iter()
+                .rev()
+                .take(48)
+                .filter_map(|msg| hub.users.iter().find(|u| u.nick == msg.from))
+                .chain(hub.users.iter().filter(|u| !u.avatar_tth.is_empty()))
+                .find(|u| {
+                    !u.avatar_tth.is_empty()
+                        && !self.attempted_avatars.contains(&u.avatar_tth)
+                        && !self.avatars.contains_key(&u.avatar_tth)
+                });
+            let Some(user) = next else {
+                break;
+            };
             let (url, nick, hash) = (hub.url.clone(), user.nick.clone(), user.avatar_tth.clone());
             self.attempted_avatars.insert(hash.clone());
+            self.avatar_jobs += 1;
             let (engine, tx) = (self.engine.clone(), self.tx.clone());
-            self.avatar_job = Some(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let image = tokio::time::timeout(
                     Duration::from_secs(8),
                     engine.fetch_avatar(&url, &nick, &hash),
@@ -445,7 +458,7 @@ impl State {
                 .and_then(Result::ok)
                 .map(|bytes| (hash, bytes));
                 let _ = tx.send(Event::AutoAvatar(image));
-            }));
+            });
         }
     }
 
@@ -922,6 +935,16 @@ impl State {
                 ui.set_query("".into());
                 ui.set_filter("".into());
             }
+            "refresh-members" => {
+                self.attempted_avatars.clear();
+                let hub = ui.get_hub().to_string();
+                if !hub.is_empty() {
+                    tokio::spawn(async move {
+                        engine.request_hub_user_ips(&hub).await;
+                    });
+                    ui.set_notice("Запрос IP и аватаров участников…".into());
+                }
+            }
             "layout" => {
                 let mut c = engine.config();
                 c.compact_ui = ui.get_compact();
@@ -929,6 +952,11 @@ impl State {
                 c.reopen_hubs_on_start = ui.get_reopen_hubs();
                 c.notify_on_pm = ui.get_notify_pm();
                 c.notify_on_download = ui.get_notify_dl();
+                c.user_col_share = ui.get_col_share();
+                c.user_col_country = ui.get_col_country();
+                c.user_col_ip = ui.get_col_ip();
+                c.user_col_client = ui.get_col_client();
+                c.user_col_description = ui.get_col_desc();
                 c.log_public_chats = ui.get_log_public_chats();
                 c.log_private_chats = ui.get_log_private_chats();
                 c.show_hub_images = ui.get_show_hub_images();
@@ -1220,7 +1248,7 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
         manual_peer_jobs: 0,
         pinned_pm: Default::default(),
         closed_pm: HashMap::new(),
-        avatar_job: None,
+        avatar_jobs: 0,
         drafts: HashMap::new(),
         files: HashMap::new(),
         path: vec![],

@@ -305,7 +305,11 @@ pub fn directory<'a>(
     })
 }
 
-fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
+fn files(
+    tree: Option<&dc_storage::DirectoryNode>,
+    filter: &str,
+    own_tths: Option<&HashSet<String>>,
+) -> Vec<Entry> {
     let Some(dir) = tree else { return vec![] };
     let mut rows: Vec<_> = dir
         .dirs
@@ -327,8 +331,14 @@ fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
         target_folder: String::new(),
         enabled: true,
     };
+    let allow = |f: &dc_storage::FileEntry| {
+        own_tths.is_none_or(|owned| f.tth.is_empty() || !owned.contains(&f.tth))
+    };
     if filter.is_empty() {
         for f in &dir.files {
+            if !allow(f) {
+                continue;
+            }
             rows.push(Entry {
                 title: f.name.clone().into(),
                 detail: f.tth.clone().into(),
@@ -348,10 +358,12 @@ fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
         fn collect_matches(
             node: &dc_storage::DirectoryNode,
             rule: &dc_core::AdlSearchRule,
+            own_tths: Option<&HashSet<String>>,
             rows: &mut Vec<Entry>,
         ) {
             for f in &node.files {
-                if rule.matches(f) && rows.len() < 500 {
+                let is_new = own_tths.is_none_or(|owned| f.tth.is_empty() || !owned.contains(&f.tth));
+                if is_new && rule.matches(f) && rows.len() < 500 {
                     rows.push(Entry {
                         title: f.name.clone().into(),
                         detail: f.tth.clone().into(),
@@ -369,18 +381,11 @@ fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
                 }
             }
             for child in &node.dirs {
-                collect_matches(child, rule, rows);
+                collect_matches(child, rule, own_tths, rows);
             }
         }
-        collect_matches(dir, &rule, &mut rows);
+        collect_matches(dir, &rule, own_tths, &mut rows);
     }
-    rows.sort_by(|a, b| {
-        let sa = a.second.parse::<usize>().unwrap_or(0);
-        let sb = b.second.parse::<usize>().unwrap_or(0);
-        let ba = a.number.parse::<u64>().unwrap_or(0);
-        let bb = b.number.parse::<u64>().unwrap_or(0);
-        sb.cmp(&sa).then_with(|| bb.cmp(&ba)).then_with(|| a.title.cmp(&b.title))
-    });
     rows
 }
 
@@ -608,7 +613,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                     });
                     if (ui.get_only_favorites() && !favorite)
                         || (!query.is_empty()
-                            && ![&u.nick, &u.country, &u.description]
+                            && ![&u.nick, &u.country, &u.ip, &u.client, &u.description]
                                 .iter()
                                 .any(|v| v.to_lowercase().contains(&query)))
                     {
@@ -619,13 +624,16 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 .collect();
             let sort = ui.get_user_sort();
             members.sort_by(|(a, _), (b, _)| {
-                let order = match sort % 3 {
+                let order = match sort % 6 {
                     1 => a.share_bytes.cmp(&b.share_bytes),
                     2 => a.country.cmp(&b.country),
+                    3 => a.ip.cmp(&b.ip),
+                    4 => a.client.cmp(&b.client),
+                    5 => a.description.cmp(&b.description),
                     _ => a.nick.cmp(&b.nick),
                 }
                 .then_with(|| a.nick.cmp(&b.nick));
-                if sort >= 3 {
+                if sort >= 6 {
                     order.reverse()
                 } else {
                     order
@@ -666,6 +674,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                             dc_core::geoip::normalize_country(&u.country).1.into()
                         },
                         third: u.ip.clone().into(),
+                        client: u.client.clone().into(),
                         ..Default::default()
                     }
                 })
@@ -794,11 +803,26 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
         None
     };
 
+    let own_tths = (page == 5 && ui.get_filelist_only_new()).then(|| {
+        state
+            .engine
+            .storage()
+            .all_hashed_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.tth)
+            .collect::<HashSet<_>>()
+    });
+
     let mut rows = match page {
         0 | 1 => catalog(ui, state, &filter),
         3 => results(ui, state.active_search_results(), &filter),
         4 => transfers(ui, s, &state.engine),
-        5 => files(adl_tree.as_ref().or_else(|| state.current_dir(ui)), &ui.get_filter()),
+        5 => files(
+            adl_tree.as_ref().or_else(|| state.current_dir(ui)),
+            &ui.get_filter(),
+            own_tths.as_ref(),
+        ),
         6 if ui.get_section() == 3 => state
             .engine
             .storage()

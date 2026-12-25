@@ -1198,3 +1198,37 @@ async fn nmdc_single_avatar_away_and_operator_commands() {
         fixture.abort();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn nmdc_batch_user_ip_populates_ip_and_country() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine().await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", hub.local_addr().unwrap());
+
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
+            read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
+            socket.get_mut().write_all(b"$Supports UserIP2|$Hello Tester|").await.unwrap();
+            read_until(&mut socket, b'|', b"$MyINFO ").await;
+            socket.get_mut().write_all(b"$MyINFO $ALL Alice <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$42$|").await.unwrap();
+
+            let req_bytes = read_until(&mut socket, b'|', b"$UserIP ").await;
+            let req = String::from_utf8_lossy(&req_bytes).into_owned();
+            assert!(req.contains("Alice$$"), "expected batch $UserIP for Alice, got {req}");
+            socket.get_mut().write_all(b"$UserIP Alice 8.8.8.8$$|").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle.snapshot().hubs.first().is_some_and(|h| {
+            h.users.iter().any(|u| u.nick == "Alice" && u.ip == "8.8.8.8")
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
+}

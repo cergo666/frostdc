@@ -149,6 +149,16 @@ pub struct AppConfig {
     pub last_open_hubs: Vec<String>,
     pub notify_on_pm: bool,
     pub notify_on_download: bool,
+    pub user_col_share: bool,
+    pub user_col_country: bool,
+    pub user_col_ip: bool,
+    pub user_col_client: bool,
+    pub user_col_description: bool,
+    pub proxy_enabled: bool,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub proxy_user: String,
+    pub proxy_pass: String,
 }
 
 impl Default for AppConfig {
@@ -254,6 +264,16 @@ impl Default for AppConfig {
             last_open_hubs: Vec::new(),
             notify_on_pm: true,
             notify_on_download: true,
+            user_col_share: true,
+            user_col_country: true,
+            user_col_ip: true,
+            user_col_client: true,
+            user_col_description: false,
+            proxy_enabled: false,
+            proxy_host: String::new(),
+            proxy_port: 1080,
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
         }
     }
 }

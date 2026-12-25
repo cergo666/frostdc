@@ -1073,6 +1073,13 @@ impl DcEngineHandle {
         Ok(())
     }
 
+    pub fn cached_avatar_bytes(&self, hash: &str) -> Option<Vec<u8>> {
+        let tth = hash.parse::<dc_proto::TthValue>().ok()?;
+        let path = self.paths.data_dir.join("avatars").join(tth.to_base32());
+        let cached = read_avatar(&path)?;
+        (dc_proto::merkle::compute_subtree_root(&cached) == tth).then_some(cached)
+    }
+
     pub async fn fetch_avatar(
         &self,
         hub: &str,
@@ -1198,6 +1205,14 @@ impl DcEngineHandle {
                 chat_only: st.config.nmdc_chat_only,
                 away: st.config.away,
                 away_message: st.config.away_message.clone(),
+                proxy: (st.config.proxy_enabled && !st.config.proxy_host.trim().is_empty()).then(|| {
+                    crate::hub::Socks5Config {
+                        host: st.config.proxy_host.trim().to_owned(),
+                        port: st.config.proxy_port,
+                        user: st.config.proxy_user.clone(),
+                        pass: st.config.proxy_pass.clone(),
+                    }
+                }),
                 url: trimmed.clone(),
                 failover_urls,
                 nick: fav
@@ -1330,6 +1345,13 @@ impl DcEngineHandle {
         }
         for url in saved {
             let _ = self.connect_hub(&url, Vec::new()).await;
+        }
+    }
+
+    pub async fn request_hub_user_ips(&self, hub_url: &str) {
+        let tx = self.state.read().hub_txs.get(hub_url).cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(HubCommand::RequestUserIps).await;
         }
     }
 

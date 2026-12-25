@@ -1,7 +1,7 @@
 import { ListView, ScrollView, ComboBox, CheckBox, Palette } from "std-widgets.slint";
 
 export struct Entry {
-    title: string, detail: string, first: string, second: string, third: string, secure-address: string,
+    title: string, detail: string, first: string, second: string, third: string, client: string, secure-address: string,
     picture: image, avatar-available: bool, fdcx-available: bool, role: string, favorite: bool, muted: bool, key: string, number: string, mark: string, selected: bool, tone: int, progress: float,
 }
 global Ink {
@@ -197,6 +197,18 @@ export component MainWindow inherits Window {
     in-out property <bool> adl-regex;
     in property <[string]> adl-rules;
     in property <[Entry]> search-tabs;
+    in-out property <bool> col-share: true;
+    in-out property <bool> col-country: true;
+    in-out property <bool> col-ip: true;
+    in-out property <bool> col-client: true;
+    in-out property <bool> col-desc;
+    in-out property <bool> user-cols-open;
+    in-out property <bool> filelist-only-new;
+    in-out property <bool> proxy-enabled;
+    in-out property <string> proxy-host;
+    in-out property <string> proxy-port: "1080";
+    in-out property <string> proxy-user;
+    in-out property <string> proxy-pass;
     in-out property <string> fdcx-address;
     in-out property <string> fdcx-relay;
     in-out property <string> notice;
@@ -386,6 +398,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout { spacing: 6px;
                         Tool { icon: @image-url("icons/arrow-left.svg"); enabled: root.folder != "/"; clicked => { root.action("up",""); } }
                         Label { text: root.folder; }
+                        CheckBox { text: "Только новые (нет у меня)"; checked <=> root.filelist-only-new; toggled => { root.action("redraw",""); } }
                         Tool { label: "Скачать папку целиком"; clicked => { root.action("batch",""); } }
                     }
                 }
@@ -501,15 +514,42 @@ export component MainWindow inherits Window {
                     HorizontalLayout { spacing: 7px; height: 32px;
                         Glyph { source: @image-url("icons/users.svg"); colorize: Ink.blue; }
                         Label { text: "Участники · " + root.users.length; font-weight: 650; horizontal-stretch: 1; }
+                        Tool { icon: @image-url("icons/refresh-cw.svg"); plain: true; clicked => { root.action("refresh-members",""); } }
+                        Tool { label: "Столбцы"; plain: true; active: root.user-cols-open; clicked => { root.user-cols-open = !root.user-cols-open; } }
                         Tool { icon: @image-url("icons/star.svg"); plain: true; active: root.only-favorites; clicked => { root.only-favorites = !root.only-favorites; root.action("redraw",""); } }
                     }
-                    Field { value <=> root.user-filter; hint: "Ник, описание или страна"; icon: @image-url("icons/search.svg"); }
+                    if root.user-cols-open: HorizontalLayout { spacing: 6px; height: 28px;
+                        CheckBox { text: "Шара"; checked <=> root.col-share; toggled => { root.save-layout(); } }
+                        CheckBox { text: "Страна"; checked <=> root.col-country; toggled => { root.save-layout(); } }
+                        CheckBox { text: "IP"; checked <=> root.col-ip; toggled => { root.save-layout(); } }
+                        CheckBox { text: "Клиент"; checked <=> root.col-client; toggled => { root.save-layout(); } }
+                        CheckBox { text: "Опис."; checked <=> root.col-desc; toggled => { root.save-layout(); } }
+                    }
+                    Field { value <=> root.user-filter; hint: "Ник, IP, клиент, описание или страна"; icon: @image-url("icons/search.svg"); }
                     HorizontalLayout { height: 23px; spacing: 6px; padding-right: 6px;
-                        for header[i] in ["Ник","Шара","Страна"]: Rectangle {
-                            min-width: i == 0 ? 80px : i == 1 ? 80px : 54px;
-                            max-width: i == 0 ? 10000px : i == 1 ? 80px : 54px;
-                            Hint { width: 100%; text: header + (root.user-sort == i ? " ↑" : root.user-sort == i + 3 ? " ↓" : ""); }
-                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == i ? i + 3 : i; root.action("redraw",""); } }
+                        Rectangle { min-width: 72px; horizontal-stretch: 1;
+                            Hint { width: 100%; text: "Ник" + (root.user-sort == 0 ? " ↑" : root.user-sort == 6 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 0 ? 6 : 0; root.action("redraw",""); } }
+                        }
+                        if root.col-share: Rectangle { width: 66px;
+                            Hint { width: 100%; text: "Шара" + (root.user-sort == 1 ? " ↑" : root.user-sort == 7 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 1 ? 7 : 1; root.action("redraw",""); } }
+                        }
+                        if root.col-country: Rectangle { width: 44px;
+                            Hint { width: 100%; text: "Страна" + (root.user-sort == 2 ? " ↑" : root.user-sort == 8 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 2 ? 8 : 2; root.action("redraw",""); } }
+                        }
+                        if root.col-ip: Rectangle { width: 92px;
+                            Hint { width: 100%; text: "IP" + (root.user-sort == 3 ? " ↑" : root.user-sort == 9 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 3 ? 9 : 3; root.action("redraw",""); } }
+                        }
+                        if root.col-client: Rectangle { width: 84px;
+                            Hint { width: 100%; text: "Клиент" + (root.user-sort == 4 ? " ↑" : root.user-sort == 10 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 4 ? 10 : 4; root.action("redraw",""); } }
+                        }
+                        if root.col-desc: Rectangle { width: 96px;
+                            Hint { width: 100%; text: "Описание" + (root.user-sort == 5 ? " ↑" : root.user-sort == 11 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 5 ? 11 : 5; root.action("redraw",""); } }
                         }
                     }
                     Rule {}
@@ -520,8 +560,11 @@ export component MainWindow inherits Window {
                             VerticalLayout { alignment: center; Avatar { item: user; diameter: root.compact ? 21px : 26px; } }
                             if user.favorite || user.muted: Glyph { width: 14px; source: user.muted ? @image-url("icons/eye-off.svg") : @image-url("icons/star.svg"); colorize: user.muted ? Ink.dim : #da971d; }
                             Label { text: user.title; horizontal-stretch: 1; color: user.muted ? Ink.dim : user.role == "op" ? Ink.blue : Ink.fg; }
-                            Hint { text: user.first; width: 80px; }
-                            Hint { text: user.second; width: 54px; }
+                            if root.col-share: Hint { text: user.first; width: 66px; }
+                            if root.col-country: Hint { text: user.second; width: 44px; }
+                            if root.col-ip: Hint { text: user.third; width: 92px; }
+                            if root.col-client: Hint { text: user.client; width: 84px; }
+                            if root.col-desc: Hint { text: user.detail; width: 96px; }
                         }
                         u := TouchArea {
                             mouse-cursor: pointer;
@@ -604,6 +647,13 @@ export component MainWindow inherits Window {
                                 }
                                 CheckBox { text: "Использовать DHT"; checked <=> root.dht; }
                                 Label { text: "Порт DHT"; } Field { value <=> root.dht-port; }
+                                CheckBox { text: "Использовать прокси SOCKS5 для хабов"; checked <=> root.proxy-enabled; }
+                                if root.proxy-enabled: HorizontalLayout { spacing: 8px;
+                                    Field { value <=> root.proxy-host; hint: "Хост SOCKS5"; }
+                                    Field { width: 80px; value <=> root.proxy-port; hint: "Порт"; }
+                                    Field { value <=> root.proxy-user; hint: "Логин (опц.)"; }
+                                    Field { value <=> root.proxy-pass; hint: "Пароль"; }
+                                }
                                 Hint { text: "Изменения вступят в силу при следующем запуске."; }
                             }
                             if root.section == 2: VerticalLayout { spacing: 9px;

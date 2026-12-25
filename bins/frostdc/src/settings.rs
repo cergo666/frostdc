@@ -29,6 +29,16 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_reopen_hubs(c.reopen_hubs_on_start);
     ui.set_notify_pm(c.notify_on_pm);
     ui.set_notify_dl(c.notify_on_download);
+    ui.set_col_share(c.user_col_share);
+    ui.set_col_country(c.user_col_country);
+    ui.set_col_ip(c.user_col_ip);
+    ui.set_col_client(c.user_col_client);
+    ui.set_col_desc(c.user_col_description);
+    ui.set_proxy_enabled(c.proxy_enabled);
+    ui.set_proxy_host(c.proxy_host.clone().into());
+    ui.set_proxy_port(c.proxy_port.to_string().into());
+    ui.set_proxy_user(c.proxy_user.clone().into());
+    ui.set_proxy_pass(c.proxy_pass.clone().into());
     ui.set_ip_rules(crate::models::strings(c.ip_filter_rules.iter().cloned()));
     ui.set_adl_rules(crate::models::strings(c.adl_rules.iter().map(|r| {
         if r.is_regex {
@@ -144,6 +154,11 @@ pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
     };
     c.nmdc_ip64 = ui.get_ip64();
     c.nmdc_chat_only = ui.get_chat_only();
+    c.proxy_enabled = ui.get_proxy_enabled();
+    c.proxy_host = ui.get_proxy_host().trim().to_owned();
+    c.proxy_port = ui.get_proxy_port().parse().unwrap_or(1080);
+    c.proxy_user = ui.get_proxy_user().to_string();
+    c.proxy_pass = ui.get_proxy_pass().to_string();
     let ip6 = ui.get_external_ip6();
     c.external_ip6 = ip6.trim().to_owned();
     if c.nmdc_ip64 && !c.external_ip6.is_empty() {

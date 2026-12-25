@@ -33,6 +33,7 @@ pub enum HubCommand {
     SetAway { away: bool, message: String },
     Kick(String),
     Redirect { nick: String, address: String, reason: String },
+    RequestUserIps,
     MainChatTo { target: String, message: String },
     PrivateMessage {
         target: String,
@@ -79,6 +80,14 @@ pub enum HubCommand {
     Disconnect,
 }
 
+#[derive(Clone, Debug)]
+pub struct Socks5Config {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+}
+
 #[derive(Clone)]
 pub struct HubConfig {
     pub url: String,
@@ -100,6 +109,7 @@ pub struct HubConfig {
     pub away: bool,
     pub away_message: String,
     pub fdcx_relay: Option<HubUrl>,
+    pub proxy: Option<Socks5Config>,
 }
 
 pub fn spawn_hub(
@@ -172,6 +182,9 @@ async fn run_hub_loop(
         });
 
         let connect_res = tokio::time::timeout(Duration::from_secs(12), async {
+            if let Some(ref proxy) = cfg.proxy {
+                return connect_socks5(proxy, &hub_url.host, hub_url.port).await;
+            }
             if hub_url.protocol.is_adc() {
                 return TcpStream::connect(hub_url.socket_addr_str()).await;
             }
@@ -773,6 +786,9 @@ where
     let mut ipv4_available = !hub_is_v6;
     let mut sent_ipv4_probe = false;
     let mut failover_supported = false;
+    let mut user_ip2_supported = false;
+    let mut requested_ips = std::collections::HashSet::<String>::new();
+    let mut next_ip_batch = Instant::now();
     let mut port_test_supported = false;
     let mut last_port_test: Option<Instant> = None;
     let mut proved_v6 = None;
@@ -850,6 +866,23 @@ where
                         if stream.write_all(line.as_bytes()).await.is_err() { return false; }
                         published_avatar = current;
                     }
+                }
+                if authenticated && user_ip2_supported && Instant::now() >= next_ip_batch {
+                    let batch: Vec<String> = users
+                        .values()
+                        .filter(|u| u.ip.is_empty() && !requested_ips.contains(&u.nick))
+                        .take(40)
+                        .map(|u| u.nick.clone())
+                        .collect();
+                    if !batch.is_empty() {
+                        for nick in &batch {
+                            requested_ips.insert(nick.clone());
+                        }
+                        let line = format!("$UserIP {}$$|", batch.join("$$"));
+                        report_hub_command(events, &cfg.url, true, "$UserIP");
+                        if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                    }
+                    next_ip_batch = Instant::now() + Duration::from_secs(2);
                 }
 
                 if round.as_ref().is_some_and(|round| round.start_at <= Instant::now()) {
@@ -1028,6 +1061,10 @@ where
                             let line = nmdc_myinfo(cfg, advertised_active, local_addr.is_some(), ip64, ipv4_available);
                             if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
                         }
+                    }
+                    HubCommand::RequestUserIps => {
+                        requested_ips.clear();
+                        next_ip_batch = Instant::now();
                     }
                     HubCommand::Kick(nick) => {
                         let nick = nick.trim();
@@ -1327,6 +1364,7 @@ where
                             nat_ip6 |= !cfg.ip64 && features.iter().any(|feature| feature == "NATIP6");
                             ip64 |= cfg.ip64 && features.iter().any(|feature| feature == "IP64");
                             failover_supported |= features.iter().any(|feature| feature == "FailOver");
+                            user_ip2_supported |= features.iter().any(|feature| feature == "UserIP2");
                             port_test_supported |= features.iter().any(|feature| feature == "PortTest");
                             tls_supported |= nat_ip6;
                             let _ = events.send(EngineEvent::NmdcFeatures { hub_url: cfg.url.clone(), avatar: avatar_supported, tls: tls_supported });
@@ -2308,6 +2346,7 @@ where
                             }
                         }
                     }
+                    HubCommand::RequestUserIps => {}
                     HubCommand::MainChatTo { .. } => {}
                     HubCommand::Say(text) => {
                         if let Some(ref sid) = my_sid {
@@ -3210,6 +3249,79 @@ fn match_adc_search(storage: &Storage, msg: &AdcMessage) -> Vec<HashedFileRecord
         .collect()
 }
 
+async fn connect_socks5(
+    proxy: &Socks5Config,
+    target_host: &str,
+    target_port: u16,
+) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+    let has_auth = !proxy.user.is_empty();
+    if has_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    }
+    let mut method_resp = [0u8; 2];
+    stream.read_exact(&mut method_resp).await?;
+    if method_resp[0] != 0x05 {
+        return Err(std::io::Error::other("Неверный ответ SOCKS5"));
+    }
+    match method_resp[1] {
+        0x00 => {}
+        0x02 if has_auth => {
+            let user = proxy.user.as_bytes();
+            let pass = proxy.pass.as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(std::io::Error::other("Слишком длинные логин или пароль SOCKS5"));
+            }
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.push(0x01);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream.write_all(&auth).await?;
+            let mut auth_resp = [0u8; 2];
+            stream.read_exact(&mut auth_resp).await?;
+            if auth_resp[1] != 0x00 {
+                return Err(std::io::Error::other("SOCKS5 отклонил логин или пароль"));
+            }
+        }
+        _ => return Err(std::io::Error::other("SOCKS5 не поддерживает выбранную аутентификацию")),
+    }
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err(std::io::Error::other("Слишком длинное имя хоста для SOCKS5"));
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream.write_all(&req).await?;
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(std::io::Error::other(format!("SOCKS5 ошибка подключения: {}", hdr[1])));
+    }
+    match hdr[3] {
+        0x01 => {
+            let mut buf = [0u8; 6];
+            stream.read_exact(&mut buf).await?;
+        }
+        0x03 => {
+            let len = stream.read_u8().await? as usize;
+            let mut buf = vec![0u8; len + 2];
+            stream.read_exact(&mut buf).await?;
+        }
+        0x04 => {
+            let mut buf = [0u8; 18];
+            stream.read_exact(&mut buf).await?;
+        }
+        _ => return Err(std::io::Error::other("Неизвестный тип адреса SOCKS5")),
+    }
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod charset_tests {
     use super::*;
@@ -3239,5 +3351,47 @@ mod charset_tests {
         let data = cp.encode("<Иван> Привет");
         let selected = detect_charset(&data).unwrap();
         assert_eq!(selected.decode(&data), "<Иван> Привет");
+    }
+
+    #[tokio::test]
+    async fn socks5_userpass_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut greet = [0u8; 4];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x02, 0x00, 0x02]);
+            s.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut ver = [0u8; 2];
+            s.read_exact(&mut ver).await.unwrap();
+            assert_eq!(ver, [0x01, 0x04]); // user "user"
+            let mut u = [0u8; 4];
+            s.read_exact(&mut u).await.unwrap();
+            assert_eq!(&u, b"user");
+            let plen = s.read_u8().await.unwrap();
+            assert_eq!(plen, 4);
+            let mut p = [0u8; 4];
+            s.read_exact(&mut p).await.unwrap();
+            assert_eq!(&p, b"pass");
+            s.write_all(&[0x01, 0x00]).await.unwrap();
+
+            let mut req_hdr = [0u8; 5];
+            s.read_exact(&mut req_hdr).await.unwrap();
+            assert_eq!(&req_hdr[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut rest = vec![0u8; req_hdr[4] as usize + 2];
+            s.read_exact(&mut rest).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0x9B])
+                .await
+                .unwrap();
+        });
+        let cfg = Socks5Config {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: "user".into(),
+            pass: "pass".into(),
+        };
+        let _stream = connect_socks5(&cfg, "example.org", 411).await.unwrap();
+        server.await.unwrap();
     }
 }
