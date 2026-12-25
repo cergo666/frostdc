@@ -26,11 +26,24 @@ struct PendingUserCommand {
     answers: Vec<String>,
 }
 
+pub struct SearchTab {
+    pub id: usize,
+    pub title: String,
+    pub query: String,
+    pub results: Vec<dc_core::SearchResultItem>,
+    pub searched: bool,
+}
+
 pub struct State {
     pub engine: DcEngineHandle,
     pub snapshot: EngineSnapshot,
     pub read: HashMap<String, i64>,
     pub searched: bool,
+    pub search_tabs: Vec<SearchTab>,
+    pub active_search_tab: usize,
+    next_search_tab_id: usize,
+    last_pm_ts: i64,
+    last_finished_id: i64,
     pub avatars: HashMap<String, slint::Image>,
     pub hub_images: HashMap<String, String>,
     attempted_images: std::collections::HashSet<String>,
@@ -57,6 +70,18 @@ fn chat_key(ui: &MainWindow) -> Chat {
 impl State {
     pub fn current_dir(&self, ui: &MainWindow) -> Option<&DirectoryNode> {
         models::directory(self.files.get(ui.get_list_name().as_str())?, &self.path)
+    }
+    pub fn current_dir_with_adl(&self, ui: &MainWindow) -> Option<DirectoryNode> {
+        let raw = self.files.get(ui.get_list_name().as_str())?;
+        let enriched = dc_core::apply_adl_rules(raw, &self.snapshot.config.adl_rules);
+        models::directory(&enriched, &self.path).cloned()
+    }
+    pub fn active_search_results(&self) -> &[dc_core::SearchResultItem] {
+        self.search_tabs
+            .iter()
+            .find(|t| t.id == self.active_search_tab)
+            .map(|t| t.results.as_slice())
+            .unwrap_or(&self.snapshot.search_results)
     }
     fn switch_chat(&mut self, ui: &MainWindow, url: &str, recipient: &str) {
         self.drafts.insert(chat_key(ui), ui.get_draft().to_string());
@@ -776,16 +801,124 @@ impl State {
                 ui.set_notice("".into());
                 ui.set_filter("".into());
                 self.searched = true;
+                if let Some(tab) = self
+                    .search_tabs
+                    .iter_mut()
+                    .find(|t| t.id == self.active_search_tab)
+                {
+                    tab.title = value.chars().take(24).collect();
+                    tab.query = value.to_owned();
+                    tab.results.clear();
+                    tab.searched = true;
+                }
                 engine.clear_search_results();
                 self.snapshot.search_results.clear();
                 tokio::spawn(async move {
                     engine.search_on_hub(query, target.as_deref()).await;
                 });
             }
+            "new-search-tab" => {
+                let id = self.next_search_tab_id;
+                self.next_search_tab_id += 1;
+                self.search_tabs.push(SearchTab {
+                    id,
+                    title: format!("Поиск {id}"),
+                    query: String::new(),
+                    results: Vec::new(),
+                    searched: false,
+                });
+                self.active_search_tab = id;
+                self.searched = false;
+                ui.set_query("".into());
+                ui.set_filter("".into());
+            }
+            "switch-search-tab" => {
+                if let Ok(id) = value.parse::<usize>() {
+                    if let Some(tab) = self.search_tabs.iter().find(|t| t.id == id) {
+                        self.active_search_tab = id;
+                        self.searched = tab.searched;
+                        ui.set_query(tab.query.clone().into());
+                        ui.set_filter("".into());
+                    }
+                }
+            }
+            "close-search-tab" => {
+                if self.search_tabs.len() > 1 {
+                    if let Ok(id) = value.parse::<usize>() {
+                        self.search_tabs.retain(|t| t.id != id);
+                        if self.active_search_tab == id {
+                            if let Some(first) = self.search_tabs.first() {
+                                self.active_search_tab = first.id;
+                                self.searched = first.searched;
+                                ui.set_query(first.query.clone().into());
+                            }
+                        }
+                    }
+                }
+            }
+            "add-ip-rule" => {
+                let cidr = value.trim();
+                ensure!(!cidr.is_empty(), "Введите IP или маску CIDR");
+                let mut probe = dc_core::IpFilter::new();
+                ensure!(probe.add_cidr(cidr, ""), "Некорректный формат IP/CIDR");
+                let mut c = engine.config();
+                if !c.ip_filter_rules.iter().any(|r| r == cidr) {
+                    c.ip_filter_rules.push(cidr.to_owned());
+                    engine.save_config(c)?;
+                }
+                ui.set_ip_rule("".into());
+                settings::load(ui, &engine.config());
+            }
+            "remove-ip-rule" => {
+                if let Ok(idx) = value.parse::<usize>() {
+                    let mut c = engine.config();
+                    if idx < c.ip_filter_rules.len() {
+                        c.ip_filter_rules.remove(idx);
+                        engine.save_config(c)?;
+                        settings::load(ui, &engine.config());
+                    }
+                }
+            }
+            "add-adl-rule" => {
+                let pattern = value.trim();
+                ensure!(!pattern.is_empty(), "Введите шаблон ADL Search");
+                let is_regex = ui.get_adl_regex();
+                let mut c = engine.config();
+                c.adl_rules.push(dc_storage::AdlRuleRecord {
+                    name: pattern.chars().take(24).collect(),
+                    pattern: pattern.to_owned(),
+                    is_regex,
+                    min_size: None,
+                    max_size: None,
+                    target_folder: pattern.chars().take(24).collect(),
+                    enabled: true,
+                });
+                engine.save_config(c)?;
+                ui.set_adl_pattern("".into());
+                settings::load(ui, &engine.config());
+            }
+            "remove-adl-rule" => {
+                if let Ok(idx) = value.parse::<usize>() {
+                    let mut c = engine.config();
+                    if idx < c.adl_rules.len() {
+                        c.adl_rules.remove(idx);
+                        engine.save_config(c)?;
+                        settings::load(ui, &engine.config());
+                    }
+                }
+            }
             "clear" => {
                 engine.clear_search_results();
                 self.snapshot.search_results.clear();
                 self.searched = false;
+                if let Some(tab) = self
+                    .search_tabs
+                    .iter_mut()
+                    .find(|t| t.id == self.active_search_tab)
+                {
+                    tab.results.clear();
+                    tab.searched = false;
+                }
                 ui.set_query("".into());
                 ui.set_filter("".into());
             }
@@ -793,6 +926,9 @@ impl State {
                 let mut c = engine.config();
                 c.compact_ui = ui.get_compact();
                 c.minimize_to_tray = ui.get_minimize_to_tray();
+                c.reopen_hubs_on_start = ui.get_reopen_hubs();
+                c.notify_on_pm = ui.get_notify_pm();
+                c.notify_on_download = ui.get_notify_dl();
                 c.log_public_chats = ui.get_log_public_chats();
                 c.log_private_chats = ui.get_log_private_chats();
                 c.show_hub_images = ui.get_show_hub_images();
@@ -1054,12 +1190,28 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
     ui.set_targets(models::strings(["Все хабы".to_owned()]));
     ui.set_search_hub("Все хабы".into());
     let (tx, rx) = mpsc::channel();
+    let last_finished_id = engine
+        .finished_transfers(1)
+        .first()
+        .map(|f| f.id)
+        .unwrap_or(0);
     let mut state = State {
         muted: snapshot.config.ignored_users.iter().cloned().collect(),
         snapshot,
         engine: engine.clone(),
         read: HashMap::new(),
         searched: false,
+        search_tabs: vec![SearchTab {
+            id: 1,
+            title: "Поиск 1".into(),
+            query: String::new(),
+            results: Vec::new(),
+            searched: false,
+        }],
+        active_search_tab: 1,
+        next_search_tab_id: 2,
+        last_pm_ts: chrono::Utc::now().timestamp(),
+        last_finished_id,
         avatars: HashMap::new(),
         hub_images: HashMap::new(),
         attempted_images: Default::default(),
@@ -1077,6 +1229,12 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
         clipboard: None,
         pending_command: None,
     };
+    if state.snapshot.config.reopen_hubs_on_start {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine.reconnect_saved_hubs().await;
+        });
+    }
     if state.snapshot.public_hubs.is_empty() {
         state.action(&ui, "refresh", "")?;
     }
@@ -1152,6 +1310,41 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
         let mut state = state.borrow_mut();
         if let Ok(mut snapshot) = receive.try_recv() {
             snapshot.hubs.sort_by(|a, b| a.url.cmp(&b.url));
+            if ui.get_notify_pm() {
+                let mut max_ts = state.last_pm_ts;
+                for hub in &snapshot.hubs {
+                    for m in &hub.messages {
+                        if m.is_pm && !m.outgoing && m.timestamp > state.last_pm_ts {
+                            max_ts = max_ts.max(m.timestamp);
+                            let viewing = ui.get_page() == 2
+                                && ui.get_hub().as_str() == hub.url
+                                && ui.get_recipient().as_str() == m.from;
+                            if !viewing {
+                                tray.notify(&format!("ЛС от {}", m.from), &m.text);
+                            }
+                        }
+                    }
+                }
+                state.last_pm_ts = max_ts;
+            }
+            if ui.get_notify_dl() {
+                if let Some(latest) = state.engine.finished_transfers(1).first() {
+                    if latest.id > state.last_finished_id && latest.direction == "download" {
+                        state.last_finished_id = latest.id;
+                        let name = std::path::Path::new(&latest.path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| latest.path.clone());
+                        tray.notify("Загрузка завершена", &name);
+                    }
+                }
+            }
+            if !snapshot.search_results.is_empty() {
+                let active_id = state.active_search_tab;
+                if let Some(tab) = state.search_tabs.iter_mut().find(|t| t.id == active_id) {
+                    tab.results = snapshot.search_results.clone();
+                }
+            }
             state.snapshot = snapshot;
             let hub = ui.get_hub();
             if !state.snapshot.hubs.iter().any(|h| h.url == hub.as_str()) {

@@ -133,6 +133,22 @@ pub struct AppConfig {
     pub transfer_dock_height: u32,
     pub transfer_dock_eta: bool,
     pub transfer_dock_size: bool,
+
+    // Auto-search, speed schedule, share refresh, IPGuard, ADL, session restore, notifications
+    pub auto_search_alternatives: bool,
+    pub auto_search_interval_secs: u64,
+    pub alt_limit_enabled: bool,
+    pub alt_limit_start_hour: u8,
+    pub alt_limit_end_hour: u8,
+    pub alt_download_kibs: u64,
+    pub alt_upload_kibs: u64,
+    pub share_refresh_minutes: u32,
+    pub ip_filter_rules: Vec<String>,
+    pub adl_rules: Vec<AdlRuleRecord>,
+    pub reopen_hubs_on_start: bool,
+    pub last_open_hubs: Vec<String>,
+    pub notify_on_pm: bool,
+    pub notify_on_download: bool,
 }
 
 impl Default for AppConfig {
@@ -224,8 +240,34 @@ impl Default for AppConfig {
             transfer_dock_height: 136,
             transfer_dock_eta: true,
             transfer_dock_size: true,
+            auto_search_alternatives: true,
+            auto_search_interval_secs: 120,
+            alt_limit_enabled: false,
+            alt_limit_start_hour: 9,
+            alt_limit_end_hour: 23,
+            alt_download_kibs: 0,
+            alt_upload_kibs: 0,
+            share_refresh_minutes: 60,
+            ip_filter_rules: Vec::new(),
+            adl_rules: Vec::new(),
+            reopen_hubs_on_start: true,
+            last_open_hubs: Vec::new(),
+            notify_on_pm: true,
+            notify_on_download: true,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdlRuleRecord {
+    pub name: String,
+    pub pattern: String,
+    pub is_regex: bool,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub target_folder: String,
+    pub enabled: bool,
 }
 
 impl AppConfig {

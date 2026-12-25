@@ -181,6 +181,22 @@ export component MainWindow inherits Window {
     in-out property <bool> chat-only;
     in-out property <bool> away;
     in-out property <string> away-message;
+    in-out property <bool> auto-search: true;
+    in-out property <bool> alt-limit;
+    in-out property <string> alt-start: "9";
+    in-out property <string> alt-end: "23";
+    in-out property <string> alt-dl: "0";
+    in-out property <string> alt-ul: "0";
+    in-out property <string> share-refresh: "60";
+    in-out property <bool> reopen-hubs: true;
+    in-out property <bool> notify-pm: true;
+    in-out property <bool> notify-dl: true;
+    in-out property <string> ip-rule;
+    in property <[string]> ip-rules;
+    in-out property <string> adl-pattern;
+    in-out property <bool> adl-regex;
+    in property <[string]> adl-rules;
+    in property <[Entry]> search-tabs;
     in-out property <string> fdcx-address;
     in-out property <string> fdcx-relay;
     in-out property <string> notice;
@@ -329,6 +345,16 @@ export component MainWindow inherits Window {
                 }
                 if root.page == 3: VerticalLayout {
                     padding: 12px; spacing: 8px;
+                    ScrollView {
+                        height: 34px; vertical-scrollbar-policy: always-off;
+                        HorizontalLayout { spacing: 4px; alignment: start;
+                            for tab in root.search-tabs: HorizontalLayout { spacing: 0px;
+                                Tool { label: tab.title; active: tab.selected; plain: true; clicked => { root.action("switch-search-tab", tab.key); } }
+                                if root.search-tabs.length > 1: Tool { icon: @image-url("icons/x.svg"); plain: true; clicked => { root.action("close-search-tab", tab.key); } }
+                            }
+                            Tool { icon: @image-url("icons/plus.svg"); label: "Новый поиск"; plain: true; clicked => { root.action("new-search-tab", ""); } }
+                        }
+                    }
                     HorizontalLayout { spacing: 8px;
                         Field { value <=> root.query; hint: "Название файла или TTH"; icon: @image-url("icons/search.svg"); accepted => { root.action("search",self.value); } }
                         if root.history.length > 0: ComboBox { model: root.history; current-index: 0; width: 136px; selected(s) => { if s != "История" { root.query = s; } } }
@@ -589,12 +615,21 @@ export component MainWindow inherits Window {
                                 Label { text: "Слоты отдачи"; } Field { value <=> root.slots; }
                                 Label { text: "Лимиты приёма и отдачи, КиБ/с · 0 без ограничений"; }
                                 HorizontalLayout { spacing: 8px; Field { value <=> root.dl-limit; } Field { value <=> root.ul-limit; } }
+                                CheckBox { text: "Автопоиск альтернативных источников (TTH)"; checked <=> root.auto-search; }
+                                CheckBox { text: "Расписание альтернативных лимитов скорости"; checked <=> root.alt-limit; }
+                                if root.alt-limit: HorizontalLayout { spacing: 8px;
+                                    Label { text: "Часы"; } Field { width: 56px; value <=> root.alt-start; }
+                                    Label { text: "—"; } Field { width: 56px; value <=> root.alt-end; }
+                                    Label { text: "Приём/отдача"; } Field { width: 76px; value <=> root.alt-dl; } Field { width: 76px; value <=> root.alt-ul; }
+                                }
                             }
                             if root.section == 3: VerticalLayout { spacing: 8px;
                                 Heading { text: "Общие папки"; }
                                 HorizontalLayout { alignment: start; spacing: 8px;
                                     Tool { label: "Добавить папку…"; primary: true; clicked => { root.action("share",""); } }
                                     Tool { label: "Пересканировать"; clicked => { root.action("scan",""); } }
+                                    Label { text: "Автообновление, мин (0 — вручную)"; }
+                                    Field { width: 72px; value <=> root.share-refresh; }
                                 }
                                 for entry[i] in root.rows: HorizontalLayout { height: 46px; spacing: 8px;
                                     Pair { title: entry.title; detail: entry.detail; }
@@ -605,6 +640,9 @@ export component MainWindow inherits Window {
                                 Heading { text: "Оформление"; }
                                 CheckBox { text: "Тёмная тема"; checked <=> root.dark; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Сворачивать в трей при закрытии окна"; checked <=> root.minimize-to-tray; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Восстанавливать открытые хабы при запуске"; checked <=> root.reopen-hubs; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Уведомления в трее о личных сообщениях"; checked <=> root.notify-pm; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Уведомления в трее о завершении загрузок"; checked <=> root.notify-dl; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Показывать изображения хабов"; checked <=> root.show-hub-images; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Загружать аватары участников чата"; checked <=> root.auto-user-avatars; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Компактные строки таблиц"; checked <=> root.compact; toggled => { root.save-layout(); } }
@@ -619,6 +657,27 @@ export component MainWindow inherits Window {
                                 CheckBox { text: "Сжатие Zstandard"; checked <=> root.zstd; }
                                 CheckBox { text: "Перекрытие сегментов загрузки"; checked <=> root.overlap; }
                                 Tool { label: "Обновить GeoIP"; clicked => { root.action("geo",""); } }
+                                Rule {}
+                                Heading { text: "IPGuard · Фильтр IP (CIDR)"; }
+                                HorizontalLayout { spacing: 8px;
+                                    Field { value <=> root.ip-rule; hint: "Например, 192.168.1.0/24 или 10.0.0.1"; }
+                                    Tool { label: "Добавить CIDR"; clicked => { root.action("add-ip-rule", root.ip-rule); } }
+                                }
+                                for rule[i] in root.ip-rules: HorizontalLayout { height: 28px; spacing: 8px;
+                                    Label { horizontal-stretch: 1; text: rule; }
+                                    Tool { label: "Удалить"; clicked => { root.action("remove-ip-rule", i); } }
+                                }
+                                Rule {}
+                                Heading { text: "ADL Search · Правила файллистов"; }
+                                HorizontalLayout { spacing: 8px;
+                                    Field { value <=> root.adl-pattern; hint: "Подстрока или регулярное выражение"; }
+                                    CheckBox { text: "Regex"; checked <=> root.adl-regex; }
+                                    Tool { label: "Добавить правило"; clicked => { root.action("add-adl-rule", root.adl-pattern); } }
+                                }
+                                for rule[i] in root.adl-rules: HorizontalLayout { height: 28px; spacing: 8px;
+                                    Label { horizontal-stretch: 1; text: rule; }
+                                    Tool { label: "Удалить"; clicked => { root.action("remove-adl-rule", i); } }
+                                }
                             }
                             if root.section == 6: VerticalLayout { spacing: 10px;
                                 Heading { text: "Импорт из DC++ и EiskaltDC++"; }

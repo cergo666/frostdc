@@ -142,7 +142,11 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
     list
 }
 
-fn results(ui: &MainWindow, s: &EngineSnapshot, filter: &str) -> Vec<Entry> {
+fn results(
+    ui: &MainWindow,
+    search_items: &[dc_core::SearchResultItem],
+    filter: &str,
+) -> Vec<Entry> {
     let types = [
         "",
         "mp3 flac wav m4a ogg",
@@ -157,7 +161,7 @@ fn results(ui: &MainWindow, s: &EngineSnapshot, filter: &str) -> Vec<Entry> {
     let mut groups = HashMap::<&str, usize>::new();
     let mut rows: Vec<Entry> = Vec::new();
     let mut sources = HashSet::new();
-    for r in &s.search_results {
+    for r in search_items {
         if (ui.get_free_only() && r.free_slots == 0)
             || r.size < min
             || (max > 0 && r.size > max)
@@ -770,11 +774,31 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
         }
         return;
     }
+    let tab_entries: Vec<Entry> = state
+        .search_tabs
+        .iter()
+        .map(|tab| Entry {
+            key: tab.id.to_string().into(),
+            title: tab.title.clone().into(),
+            selected: tab.id == state.active_search_tab,
+            ..Default::default()
+        })
+        .collect();
+    if !ui.get_search_tabs().iter().eq(tab_entries.iter().cloned()) {
+        ui.set_search_tabs(model(tab_entries));
+    }
+
+    let adl_tree = if page == 5 {
+        state.current_dir_with_adl(ui)
+    } else {
+        None
+    };
+
     let mut rows = match page {
         0 | 1 => catalog(ui, state, &filter),
-        3 => results(ui, s, &filter),
+        3 => results(ui, state.active_search_results(), &filter),
         4 => transfers(ui, s, &state.engine),
-        5 => files(state.current_dir(ui), &ui.get_filter()),
+        5 => files(adl_tree.as_ref().or_else(|| state.current_dir(ui)), &ui.get_filter()),
         6 if ui.get_section() == 3 => state
             .engine
             .storage()
@@ -896,7 +920,7 @@ mod chat_tests {
                 source_kind: "Hub".into(),
             },
         ];
-        let rows = results(&ui, &snap, "");
+        let rows = results(&ui, &snap.search_results, "");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title.as_str(), "popular.bin");
         assert_eq!(rows[0].second.as_str(), "2");

@@ -32,7 +32,7 @@ pub use engine::{
 pub use geoip::{CountryInfo, GeoIpService};
 pub use hublist::PublicHubEntry;
 pub use ipfilter::IpFilter;
-pub use search::{AdlSearchRule, SearchQuery, SearchResultItem};
+pub use search::{apply_adl_rules, AdlSearchRule, SearchQuery, SearchResultItem};
 pub use segments::{SegmentAssignment, SegmentCoordinator};
 pub use tls::TlsMaterial;
 

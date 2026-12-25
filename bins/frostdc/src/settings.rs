@@ -19,6 +19,24 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_slots(c.slots.to_string().into());
     ui.set_dl_limit(c.max_download_kibs.to_string().into());
     ui.set_ul_limit(c.max_upload_kibs.to_string().into());
+    ui.set_auto_search(c.auto_search_alternatives);
+    ui.set_alt_limit(c.alt_limit_enabled);
+    ui.set_alt_start(c.alt_limit_start_hour.to_string().into());
+    ui.set_alt_end(c.alt_limit_end_hour.to_string().into());
+    ui.set_alt_dl(c.alt_download_kibs.to_string().into());
+    ui.set_alt_ul(c.alt_upload_kibs.to_string().into());
+    ui.set_share_refresh(c.share_refresh_minutes.to_string().into());
+    ui.set_reopen_hubs(c.reopen_hubs_on_start);
+    ui.set_notify_pm(c.notify_on_pm);
+    ui.set_notify_dl(c.notify_on_download);
+    ui.set_ip_rules(crate::models::strings(c.ip_filter_rules.iter().cloned()));
+    ui.set_adl_rules(crate::models::strings(c.adl_rules.iter().map(|r| {
+        if r.is_regex {
+            format!("re: {}", r.pattern)
+        } else {
+            r.pattern.clone()
+        }
+    })));
     ui.set_tcp(c.tcp_port.to_string().into());
     ui.set_external_ip(c.external_ip.clone().into());
     ui.set_external_ip6(c.external_ip6.clone().into());
@@ -101,6 +119,18 @@ pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
     ensure!(c.slots > 0, "Нужен хотя бы один слот отдачи");
     c.max_download_kibs = ui.get_dl_limit().parse()?;
     c.max_upload_kibs = ui.get_ul_limit().parse()?;
+    c.auto_search_alternatives = ui.get_auto_search();
+    c.alt_limit_enabled = ui.get_alt_limit();
+    if c.alt_limit_enabled {
+        let s: u8 = ui.get_alt_start().parse().unwrap_or(9);
+        let e: u8 = ui.get_alt_end().parse().unwrap_or(23);
+        ensure!(s < 24 && e < 24, "Часы расписания должны быть от 0 до 23");
+        c.alt_limit_start_hour = s;
+        c.alt_limit_end_hour = e;
+        c.alt_download_kibs = ui.get_alt_dl().parse().unwrap_or(0);
+        c.alt_upload_kibs = ui.get_alt_ul().parse().unwrap_or(0);
+    }
+    c.share_refresh_minutes = ui.get_share_refresh().parse().unwrap_or(60);
     c.fdcx_address = ui.get_fdcx_address().trim().to_owned();
     c.fdcx_relay = ui.get_fdcx_relay().trim().to_owned();
     c.tcp_port = ui.get_tcp().parse()?;

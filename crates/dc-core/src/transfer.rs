@@ -100,7 +100,7 @@ impl TransferCompression {
 /// Simple token-bucket rate limiter (0 KiB/s = unlimited).
 #[derive(Clone)]
 pub struct BandwidthLimiter {
-    bytes_per_sec: u64,
+    bytes_per_sec: Arc<std::sync::atomic::AtomicU64>,
     state: Arc<AsyncMutex<(f64, Instant)>>,
 }
 
@@ -108,23 +108,29 @@ impl BandwidthLimiter {
     pub fn new(kibs_per_sec: u64) -> Self {
         let bps = kibs_per_sec.saturating_mul(1024);
         Self {
-            bytes_per_sec: bps,
+            bytes_per_sec: Arc::new(std::sync::atomic::AtomicU64::new(bps)),
             state: Arc::new(AsyncMutex::new((bps as f64, Instant::now()))),
         }
     }
 
+    pub fn set_limit_kibs(&self, kibs_per_sec: u64) {
+        self.bytes_per_sec
+            .store(kibs_per_sec.saturating_mul(1024), Ordering::Relaxed);
+    }
+
     pub async fn consume(&self, bytes: usize) {
-        if self.bytes_per_sec == 0 || bytes == 0 {
+        let bps = self.bytes_per_sec.load(Ordering::Relaxed);
+        if bps == 0 || bytes == 0 {
             return;
         }
         let mut st = self.state.lock().await;
         let now = Instant::now();
         let elapsed = now.duration_since(st.1).as_secs_f64();
         st.1 = now;
-        let cap = (self.bytes_per_sec as f64).max(bytes as f64);
-        st.0 = (st.0 + elapsed * self.bytes_per_sec as f64).min(cap);
+        let cap = (bps as f64).max(bytes as f64);
+        st.0 = (st.0 + elapsed * bps as f64).min(cap);
         if st.0 < bytes as f64 {
-            let wait_secs = (bytes as f64 - st.0) / self.bytes_per_sec as f64;
+            let wait_secs = (bytes as f64 - st.0) / bps as f64;
             st.0 = 0.0;
             drop(st);
             tokio::time::sleep(Duration::from_secs_f64(wait_secs.min(2.0))).await;
@@ -263,6 +269,11 @@ impl TransferManager {
             tcp_port: Arc::new(RwLock::new(cfg.tcp_port)),
             tls_port: Arc::new(RwLock::new(cfg.tls_port)),
         }
+    }
+
+    pub fn update_bandwidth_limits(&self, dl_kibs: u64, ul_kibs: u64) {
+        self.dl_limiter.set_limit_kibs(dl_kibs);
+        self.ul_limiter.set_limit_kibs(ul_kibs);
     }
 
     pub(crate) fn set_profile_avatar(&self, bytes: Option<Vec<u8>>) {

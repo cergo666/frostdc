@@ -282,6 +282,7 @@ pub struct DcEngineHandle {
     geoip: GeoIpService,
     tls: TlsMaterial,
     transfers: TransferManager,
+    ip_filter: Arc<RwLock<IpFilter>>,
     dht: Arc<RwLock<Option<DhtHandle>>>,
     state: Arc<RwLock<EngineState>>,
     hash_progress: Arc<RwLock<HashProgress>>,
@@ -315,19 +316,21 @@ impl DcEngine {
         let pid = Pid::from_str(&config.pid).unwrap_or_else(|_| Pid::generate());
         let my_cid = pid.to_cid();
         let ip_filter = Arc::new(RwLock::new(IpFilter::new()));
+        reload_ip_filter(&ip_filter, &config.ip_filter_rules);
+        let (init_dl, init_ul) = effective_bandwidth_limits(&config);
         let transfers = TransferManager::new(TransferConfig {
             my_cid,
             nick: config.nick.clone(),
             storage: storage.clone(),
             indexer: indexer.clone(),
             tls: tls.clone(),
-            ip_filter,
+            ip_filter: ip_filter.clone(),
             filelists_dir: paths.filelists_dir.clone(),
             tcp_port: config.tcp_port,
             tls_port: config.tls_port,
             max_connections: config.max_concurrent_connections,
-            max_download_kibs: config.max_download_kibs,
-            max_upload_kibs: config.max_upload_kibs,
+            max_download_kibs: init_dl,
+            max_upload_kibs: init_ul,
         });
         let avatar_path = paths.config_dir.join("profile-avatar.png");
         transfers.set_profile_avatar(
@@ -412,6 +415,7 @@ impl DcEngine {
             geoip: geoip.clone(),
             tls,
             transfers,
+            ip_filter,
             dht: dht_holder.clone(),
             state: state.clone(),
             hash_progress,
@@ -642,6 +646,25 @@ impl DcEngine {
         let worker = handle.clone();
         let task = tokio::spawn(async move { worker.run_download_queue().await });
         *handle.queue_task.write() = Some(task.abort_handle());
+
+        // Speed schedule & periodic share auto-refresh
+        let sched_handle = handle.clone();
+        tokio::spawn(async move {
+            let mut last_refresh = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let cfg = sched_handle.config();
+                let (dl, ul) = effective_bandwidth_limits(&cfg);
+                sched_handle.transfers.update_bandwidth_limits(dl, ul);
+                if cfg.share_refresh_minutes > 0
+                    && last_refresh.elapsed()
+                        >= std::time::Duration::from_secs(u64::from(cfg.share_refresh_minutes) * 60)
+                {
+                    last_refresh = std::time::Instant::now();
+                    sched_handle.refresh_share_async();
+                }
+            }
+        });
         Ok(Self { handle })
     }
 
@@ -857,7 +880,15 @@ impl DcEngineHandle {
                     retry.insert(key, Instant::now() + Duration::from_secs(90));
                     break;
                 }
-                if next_search <= Instant::now() && !searched.contains_key(&item.tth) {
+                let (auto_search, search_interval) = {
+                    let st = self.state.read();
+                    (
+                        st.config.auto_search_alternatives,
+                        st.config.auto_search_interval_secs.max(15),
+                    )
+                };
+                if auto_search && next_search <= Instant::now() && !searched.contains_key(&item.tth)
+                {
                     for tx in hubs.values() {
                         let _ = tx.try_send(HubCommand::Search {
                             text: String::new(),
@@ -866,7 +897,7 @@ impl DcEngineHandle {
                         });
                     }
                     next_search = Instant::now() + Duration::from_secs(8);
-                    searched.insert(item.tth, Instant::now() + Duration::from_secs(120));
+                    searched.insert(item.tth, Instant::now() + Duration::from_secs(search_interval));
                 }
             }
         }
@@ -1268,7 +1299,11 @@ impl DcEngineHandle {
             self.events.clone(),
             on_dht_peer,
         );
-        st.hub_txs.insert(trimmed, tx);
+        st.hub_txs.insert(trimmed.clone(), tx);
+        if !st.config.last_open_hubs.contains(&trimmed) {
+            st.config.last_open_hubs.push(trimmed);
+            let _ = st.config.save(&self.paths.config_file);
+        }
         Ok(())
     }
 
@@ -1276,10 +1311,25 @@ impl DcEngineHandle {
         let tx = {
             let mut state = self.state.write();
             state.hubs.remove(url);
+            state.config.last_open_hubs.retain(|u| u != url);
+            let _ = state.config.save(&self.paths.config_file);
             state.hub_txs.remove(url)
         };
         if let Some(tx) = tx {
             let _ = tx.send(HubCommand::Disconnect).await;
+        }
+    }
+
+    pub async fn reconnect_saved_hubs(&self) {
+        let (reopen, saved) = {
+            let st = self.state.read();
+            (st.config.reopen_hubs_on_start, st.config.last_open_hubs.clone())
+        };
+        if !reopen {
+            return;
+        }
+        for url in saved {
+            let _ = self.connect_hub(&url, Vec::new()).await;
         }
     }
 
@@ -1943,6 +1993,9 @@ impl DcEngineHandle {
         let mut state = self.state.write();
         config.save(&self.paths.config_file)?;
         self.transfers.set_fdcx_address(&config.fdcx_address);
+        let (dl, ul) = effective_bandwidth_limits(&config);
+        self.transfers.update_bandwidth_limits(dl, ul);
+        reload_ip_filter(&self.ip_filter, &config.ip_filter_rules);
         self.transfers.set_upload_slots(config.slots);
         state.config = config;
         Ok(())
@@ -1979,5 +2032,33 @@ impl DcEngineHandle {
         if let Some(dht) = dht_opt {
             dht.shutdown().await;
         }
+    }
+}
+
+fn effective_bandwidth_limits(cfg: &AppConfig) -> (u64, u64) {
+    if !cfg.alt_limit_enabled {
+        return (cfg.max_download_kibs, cfg.max_upload_kibs);
+    }
+    use chrono::Timelike;
+    let hour = chrono::Local::now().hour() as u8;
+    let start = cfg.alt_limit_start_hour % 24;
+    let end = cfg.alt_limit_end_hour % 24;
+    let active = if start <= end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    };
+    if active {
+        (cfg.alt_download_kibs, cfg.alt_upload_kibs)
+    } else {
+        (cfg.max_download_kibs, cfg.max_upload_kibs)
+    }
+}
+
+fn reload_ip_filter(ip_filter: &Arc<RwLock<IpFilter>>, rules: &[String]) {
+    let mut guard = ip_filter.write();
+    guard.clear();
+    for cidr in rules {
+        guard.add_cidr(cidr, "User rule");
     }
 }

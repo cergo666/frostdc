@@ -30,6 +30,15 @@ impl TrayHandle {
     pub fn try_recv(&self) -> Option<TrayCommand> {
         self.rx.try_recv().ok()
     }
+
+    pub fn notify(&self, title: &str, body: &str) {
+        #[cfg(target_os = "windows")]
+        if self.hwnd != 0 {
+            win32::notify(self.hwnd, title, body);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (title, body);
+    }
 }
 
 impl Drop for TrayHandle {
@@ -58,10 +67,13 @@ mod win32 {
     const WM_RBUTTONUP: u32 = 0x0205;
 
     const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
     const NIM_DELETE: u32 = 0x0000_0002;
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
 
     const MF_STRING: u32 = 0x0000_0000;
     const TPM_RIGHTALIGN: u32 = 0x0008;
@@ -346,6 +358,21 @@ mod win32 {
     pub fn shutdown(hwnd: isize) {
         unsafe {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+
+    pub fn notify(hwnd: isize, title: &str, body: &str) {
+        let mut data = icon_data(hwnd, 0);
+        data.u_flags = NIF_INFO;
+        data.dw_info_flags = NIIF_INFO;
+        for (i, ch) in title.encode_utf16().enumerate().take(63) {
+            data.sz_info_title[i] = ch;
+        }
+        for (i, ch) in body.encode_utf16().enumerate().take(255) {
+            data.sz_info[i] = ch;
+        }
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
 }
