@@ -32,6 +32,7 @@ pub struct State {
     pub read: HashMap<String, i64>,
     pub searched: bool,
     pub avatars: HashMap<String, slint::Image>,
+    pub hub_images: HashMap<String, String>,
     attempted_images: std::collections::HashSet<String>,
     attempted_avatars: std::collections::HashSet<String>,
     image_pending: bool,
@@ -337,12 +338,21 @@ impl State {
         Ok(())
     }
     fn load_visible_images(&mut self, ui: &MainWindow) {
-        if ui.get_show_hub_images() && !self.image_pending && self.attempted_images.len() < 128 {
+        for hub in &self.snapshot.hubs {
+            if !hub.image_url.is_empty() {
+                let norm = dc_proto::HubUrl::parse(&hub.url)
+                    .map(|u| u.normalized())
+                    .unwrap_or_else(|_| hub.url.clone());
+                self.hub_images.insert(norm, hub.image_url.clone());
+                self.hub_images.insert(hub.url.clone(), hub.image_url.clone());
+            }
+        }
+        if ui.get_show_hub_images() && !self.image_pending && self.attempted_images.len() < 512 {
             let from_catalog = self
                 .snapshot
                 .public_hubs
                 .iter()
-                .filter(|_| ui.get_page() <= 1)
+                .filter(|hub| ui.get_page() <= 1 && !hub.image_url.is_empty())
                 .take(64)
                 .map(|hub| hub.image_url.as_str());
             let next = self
@@ -782,6 +792,7 @@ impl State {
             "layout" => {
                 let mut c = engine.config();
                 c.compact_ui = ui.get_compact();
+                c.minimize_to_tray = ui.get_minimize_to_tray();
                 c.log_public_chats = ui.get_log_public_chats();
                 c.log_private_chats = ui.get_log_private_chats();
                 c.show_hub_images = ui.get_show_hub_images();
@@ -1050,6 +1061,7 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
         read: HashMap::new(),
         searched: false,
         avatars: HashMap::new(),
+        hub_images: HashMap::new(),
         attempted_images: Default::default(),
         attempted_avatars: Default::default(),
         image_pending: false,
@@ -1109,10 +1121,34 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(450)).await;
         }
     });
+    let tray = crate::tray::TrayHandle::start();
+    let quitting = std::rc::Rc::new(std::cell::Cell::new(false));
     let timer = Timer::default();
     let weak = ui.as_weak();
+    let quitting_timer = quitting.clone();
     timer.start(TimerMode::Repeated, Duration::from_millis(180), move || {
         let ui = weak.unwrap();
+        while let Some(cmd) = tray.try_recv() {
+            match cmd {
+                crate::tray::TrayCommand::Toggle => {
+                    let _ = slint::winit_030::WinitWindowAccessor::with_winit_window(
+                        ui.window(),
+                        |w| {
+                            let show = !w.is_visible().unwrap_or(true);
+                            w.set_visible(show);
+                            if show {
+                                w.set_minimized(false);
+                                w.focus_window();
+                            }
+                        },
+                    );
+                }
+                crate::tray::TrayCommand::Quit => {
+                    quitting_timer.set(true);
+                    let _ = slint::quit_event_loop();
+                }
+            }
+        }
         let mut state = state.borrow_mut();
         if let Ok(mut snapshot) = receive.try_recv() {
             snapshot.hubs.sort_by(|a, b| a.url.cmp(&b.url));
@@ -1150,6 +1186,21 @@ pub fn run(engine: DcEngineHandle) -> Result<()> {
         models::render(&ui, &state);
     });
     use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    let weak = ui.as_weak();
+    let quitting_close = quitting.clone();
+    ui.window().on_close_requested(move || {
+        if !quitting_close.get() {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_minimize_to_tray() {
+                    let _ = ui.window().with_winit_window(|w| {
+                        w.set_visible(false);
+                    });
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+            }
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
     let weak = ui.as_weak();
     let mut ctrl = false;
     ui.window().on_winit_window_event(move |_, event| {

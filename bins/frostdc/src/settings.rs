@@ -50,6 +50,7 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_overlap(c.overlap_chunks);
     ui.set_dark(c.dark_theme);
     ui.set_compact(c.compact_ui);
+    ui.set_minimize_to_tray(c.minimize_to_tray);
     ui.set_log_public_chats(c.log_public_chats);
     ui.set_log_private_chats(c.log_private_chats);
     ui.set_show_hub_images(c.show_hub_images);

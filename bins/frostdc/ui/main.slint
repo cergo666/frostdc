@@ -124,6 +124,7 @@ export component MainWindow inherits Window {
     background: Ink.bg; default-font-size: 13px;
     in-out property <bool> dark <=> Ink.dark;
     in-out property <bool> compact;
+    in-out property <bool> minimize-to-tray: true;
     in-out property <bool> show-hub-images: true;
     in-out property <bool> auto-user-avatars: true;
     in-out property <bool> log-public-chats;
@@ -603,6 +604,7 @@ export component MainWindow inherits Window {
                             if root.section == 4: VerticalLayout { spacing: 12px;
                                 Heading { text: "Оформление"; }
                                 CheckBox { text: "Тёмная тема"; checked <=> root.dark; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Сворачивать в трей при закрытии окна"; checked <=> root.minimize-to-tray; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Показывать изображения хабов"; checked <=> root.show-hub-images; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Загружать аватары участников чата"; checked <=> root.auto-user-avatars; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Компактные строки таблиц"; checked <=> root.compact; toggled => { root.save-layout(); } }

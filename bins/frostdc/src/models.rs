@@ -94,7 +94,22 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
             row.detail = format!("{} · {}", row.detail, h.software).into();
         }
         if ui.get_show_hub_images() {
-            row.picture = state.avatars.get(&h.image_url).cloned().unwrap_or_default();
+            let norm = dc_proto::HubUrl::parse(&h.address)
+                .map(|u| u.normalized())
+                .unwrap_or_else(|_| h.address.clone());
+            let img_url = if !h.image_url.is_empty() {
+                Some(h.image_url.as_str())
+            } else {
+                state
+                    .hub_images
+                    .get(&norm)
+                    .or_else(|| state.hub_images.get(&h.address))
+                    .or_else(|| state.hub_images.get(&h.secure_address))
+                    .map(String::as_str)
+            };
+            if let Some(url) = img_url {
+                row.picture = state.avatars.get(url).cloned().unwrap_or_default();
+            }
         }
         row.first = h.users.to_string().into();
         row.second = format_bytes(h.shared_bytes).into();
@@ -107,7 +122,20 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
             if matches(&h.name, &h.address, "", &h.description)
                 && !s.public_hubs.iter().any(|p| p.address == h.address)
             {
-                list.push(hub_row(&h.name, &h.address, &h.description, true));
+                let mut row = hub_row(&h.name, &h.address, &h.description, true);
+                if ui.get_show_hub_images() {
+                    let norm = dc_proto::HubUrl::parse(&h.address)
+                        .map(|u| u.normalized())
+                        .unwrap_or_else(|_| h.address.clone());
+                    if let Some(url) = state
+                        .hub_images
+                        .get(&norm)
+                        .or_else(|| state.hub_images.get(&h.address))
+                    {
+                        row.picture = state.avatars.get(url).cloned().unwrap_or_default();
+                    }
+                }
+                list.push(row);
             }
         }
     }
@@ -173,6 +201,13 @@ fn results(ui: &MainWindow, s: &EngineSnapshot, filter: &str) -> Vec<Entry> {
             ..Default::default()
         });
     }
+    rows.sort_by(|a, b| {
+        let sa = a.second.parse::<usize>().unwrap_or(0);
+        let sb = b.second.parse::<usize>().unwrap_or(0);
+        let ba = a.number.parse::<u64>().unwrap_or(0);
+        let bb = b.number.parse::<u64>().unwrap_or(0);
+        sb.cmp(&sa).then_with(|| bb.cmp(&ba)).then_with(|| a.title.cmp(&b.title))
+    });
     rows
 }
 
@@ -335,6 +370,13 @@ fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
         }
         collect_matches(dir, &rule, &mut rows);
     }
+    rows.sort_by(|a, b| {
+        let sa = a.second.parse::<usize>().unwrap_or(0);
+        let sb = b.second.parse::<usize>().unwrap_or(0);
+        let ba = a.number.parse::<u64>().unwrap_or(0);
+        let bb = b.number.parse::<u64>().unwrap_or(0);
+        sb.cmp(&sa).then_with(|| bb.cmp(&ba)).then_with(|| a.title.cmp(&b.title))
+    });
     rows
 }
 
@@ -804,5 +846,61 @@ mod chat_tests {
         assert!(mentions("Привет, Ёж!", "ёж"));
         assert!(!mentions("Ёжик и мой_ёж", "ёж"));
         assert!(!mentions("Служебное сообщение", ""));
+    }
+
+    #[test]
+    fn search_results_sorted_descending_by_sources() {
+        let ui = crate::MainWindow::new().unwrap();
+        ui.set_file_type(0);
+        let mut snap = EngineSnapshot::default();
+        let tth1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string();
+        let tth2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string();
+        snap.search_results = vec![
+            dc_core::SearchResultItem {
+                nick: "u1".into(),
+                cid: "c1".into(),
+                hub_url: "dchub://a:411".into(),
+                file_path: "rare.bin".into(),
+                file_name: "rare.bin".into(),
+                size: 1000,
+                is_dir: false,
+                tth: Some(tth1),
+                free_slots: 1,
+                total_slots: 1,
+                source_kind: "Hub".into(),
+            },
+            dc_core::SearchResultItem {
+                nick: "u1".into(),
+                cid: "c1".into(),
+                hub_url: "dchub://a:411".into(),
+                file_path: "popular.bin".into(),
+                file_name: "popular.bin".into(),
+                size: 500,
+                is_dir: false,
+                tth: Some(tth2.clone()),
+                free_slots: 1,
+                total_slots: 1,
+                source_kind: "Hub".into(),
+            },
+            dc_core::SearchResultItem {
+                nick: "u2".into(),
+                cid: "c2".into(),
+                hub_url: "dchub://b:411".into(),
+                file_path: "popular.bin".into(),
+                file_name: "popular.bin".into(),
+                size: 500,
+                is_dir: false,
+                tth: Some(tth2),
+                free_slots: 1,
+                total_slots: 1,
+                source_kind: "Hub".into(),
+            },
+        ];
+        let rows = results(&ui, &snap, "");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title.as_str(), "popular.bin");
+        assert_eq!(rows[0].second.as_str(), "2");
+        assert_eq!(rows[1].title.as_str(), "rare.bin");
+        assert_eq!(rows[1].second.as_str(), "1");
     }
 }

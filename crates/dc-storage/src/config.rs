@@ -123,6 +123,7 @@ pub struct AppConfig {
     // UI
     pub dark_theme: bool,
     pub compact_ui: bool,
+    pub minimize_to_tray: bool,
     pub show_hub_images: bool,
     pub auto_user_avatars: bool,
     pub ui_scale_percent: u16,
@@ -213,6 +214,7 @@ impl Default for AppConfig {
             max_udp_packet_bytes: 8192,
             dark_theme: true,
             compact_ui: false,
+            minimize_to_tray: true,
             show_hub_images: true,
             auto_user_avatars: true,
             ui_scale_percent: 100,

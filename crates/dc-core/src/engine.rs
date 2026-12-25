@@ -120,7 +120,7 @@ fn push_hub_diagnostic(hub: &mut HubSnapshot, message: &str) {
     ));
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub nick: String,
     pub cid: String,
