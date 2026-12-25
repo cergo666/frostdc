@@ -9,6 +9,12 @@ pub mod geoip;
 pub mod hub;
 pub mod hublist;
 pub mod ipfilter;
+mod nmdc_ccpm;
+mod nmdc_fdcx;
+pub use nmdc_fdcx::{FdcxHubWallet, FdcxWallet};
+mod nmdc_nat;
+mod nmdc_search;
+mod nmdc_zlib;
 pub mod rate_limit;
 pub mod search;
 pub mod segments;
@@ -21,12 +27,12 @@ pub use dc_storage::{
 };
 pub use engine::{
     ChatMessage, DcEngine, DcEngineHandle, EngineEvent, EngineSnapshot, HubSnapshot, OnlineUser,
-    TransferSnapshot,
+    SearchSpyEntry, TransferSnapshot,
 };
 pub use geoip::{CountryInfo, GeoIpService};
 pub use hublist::PublicHubEntry;
 pub use ipfilter::IpFilter;
-pub use search::{AdlSearchRule, SearchQuery, SearchResultItem};
+pub use search::{apply_adl_rules, AdlSearchRule, SearchQuery, SearchResultItem};
 pub use segments::{SegmentAssignment, SegmentCoordinator};
 pub use tls::TlsMaterial;
 
@@ -52,6 +58,8 @@ pub enum CoreError {
     Hub(String),
     #[error("transfer error: {0}")]
     Transfer(String),
+    #[error("Уже запрошено подключение к участнику NMDC")]
+    NmdcPeerBusy,
     #[error("connectivity error: {0}")]
     Connectivity(String),
 }

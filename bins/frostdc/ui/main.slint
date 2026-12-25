@@ -1,8 +1,8 @@
 import { ListView, ScrollView, ComboBox, CheckBox, Palette } from "std-widgets.slint";
 
 export struct Entry {
-    title: string, detail: string, first: string, second: string, third: string,
-    picture: image, avatar-available: bool, role: string, favorite: bool, muted: bool, key: string, number: string, mark: string, selected: bool, tone: int, progress: float,
+    title: string, detail: string, first: string, second: string, third: string, client: string, secure-address: string,
+    picture: image, avatar-available: bool, fdcx-available: bool, role: string, favorite: bool, muted: bool, key: string, number: string, mark: string, selected: bool, tone: int, progress: float,
 }
 global Ink {
     in-out property <bool> dark;
@@ -55,6 +55,7 @@ component Tool inherits Rectangle {
 component Field inherits Rectangle {
     in-out property <string> value <=> edit.text;
     in property <string> hint;
+    in property <bool> mask-input;
     in property <image> icon;
     callback accepted;
     forward-focus: edit;
@@ -67,7 +68,7 @@ component Field inherits Rectangle {
         Rectangle {
             clip: true;
             if edit.text == "": Label { text: root.hint; color: Ink.dim; width: 100%; horizontal-alignment: left; }
-            edit := TextInput { single-line: true; color: Ink.fg; font-size: 13px; vertical-alignment: center; accepted => { root.accepted(); } }
+            edit := TextInput { single-line: true; input-type: root.mask-input ? InputType.password : InputType.text; color: Ink.fg; font-size: 13px; vertical-alignment: center; accepted => { root.accepted(); } }
         }
         if edit.text != "": Rectangle {
             width: 16px;
@@ -123,8 +124,11 @@ export component MainWindow inherits Window {
     background: Ink.bg; default-font-size: 13px;
     in-out property <bool> dark <=> Ink.dark;
     in-out property <bool> compact;
+    in-out property <bool> minimize-to-tray: true;
     in-out property <bool> show-hub-images: true;
     in-out property <bool> auto-user-avatars: true;
+    in-out property <bool> log-public-chats;
+    in-out property <bool> log-private-chats;
     in-out property <bool> dock;
     in-out property <int> page;
     in-out property <int> section;
@@ -136,11 +140,19 @@ export component MainWindow inherits Window {
     in-out property <string> max-size;
     in-out property <bool> free-only;
     in-out property <int> file-type;
+    in-out property <int> catalog-source;
+    in property <[string]> catalog-sources;
     in-out property <int> protocol;
+    in-out property <string> diagnostics-hub;
+    in-out property <string> diagnostics-filter;
+    in-out property <int> diagnostics-direction;
+    in property <string> port-summary;
+    in property <[string]> diagnostics;
     in-out property <int> sort;
     in-out property <string> user-filter;
     in-out property <string> draft;
     in-out property <string> recipient;
+    in property <[Entry]> private-tabs;
     in-out property <string> chat-filter;
     in-out property <string> hub;
     in-out property <string> list-name;
@@ -164,6 +176,44 @@ export component MainWindow inherits Window {
     in-out property <bool> overlap;
     in-out property <int> mode;
     in-out property <string> external-ip;
+    in-out property <string> external-ip6;
+    in-out property <bool> ip64;
+    in-out property <bool> chat-only;
+    in-out property <bool> away;
+    in-out property <string> away-message;
+    in-out property <bool> auto-search: true;
+    in-out property <bool> alt-limit;
+    in-out property <string> alt-start: "9";
+    in-out property <string> alt-end: "23";
+    in-out property <string> alt-dl: "0";
+    in-out property <string> alt-ul: "0";
+    in-out property <string> share-refresh: "60";
+    in-out property <bool> reopen-hubs: true;
+    in-out property <bool> notify-pm: true;
+    in-out property <bool> notify-dl: true;
+    in-out property <string> ip-rule;
+    in property <[string]> ip-rules;
+    in-out property <string> adl-pattern;
+    in-out property <bool> adl-regex;
+    in property <[string]> adl-rules;
+    in property <[Entry]> search-tabs;
+    in-out property <bool> search-spy-mode: false;
+    in-out property <bool> search-spy-ignore-tth: true;
+    in-out property <bool> search-spy-paused: false;
+    in-out property <bool> col-share: true;
+    in-out property <bool> col-country: true;
+    in-out property <bool> col-ip: true;
+    in-out property <bool> col-client: true;
+    in-out property <bool> col-desc;
+    in-out property <bool> user-cols-open;
+    in-out property <bool> filelist-only-new;
+    in-out property <bool> proxy-enabled;
+    in-out property <string> proxy-host;
+    in-out property <string> proxy-port: "1080";
+    in-out property <string> proxy-user;
+    in-out property <string> proxy-pass;
+    in-out property <string> fdcx-address;
+    in-out property <string> fdcx-relay;
     in-out property <string> notice;
     in property <string> network;
     in property <string> stats;
@@ -175,6 +225,7 @@ export component MainWindow inherits Window {
     in property <string> version;
     in property <bool> busy;
     in property <bool> online;
+    in property <image> profile-avatar;
     in property <[Entry]> rows;
     in property <[Entry]> hubs;
     in property <[Entry]> users;
@@ -190,9 +241,22 @@ export component MainWindow inherits Window {
     callback save-layout();
     property <bool> catalog: page == 0 || page == 1;
     property <length> row-height: compact ? 35px : 49px;
-    property <length> dock-height: 136px;
+    in-out property <length> dock-height: 136px;
+    in-out property <bool> dock-size: true;
+    in-out property <bool> dock-eta: true;
+    in-out property <int> dock-filter;
+
     property <length> user-width: clamp(root.width * 0.29, 325px, 560px);
     in-out property <int> user-sort;
+    in-out property <bool> favorite-editor;
+    in property <string> favorite-key;
+    in-out property <string> favorite-name;
+    in-out property <string> favorite-address;
+    in-out property <string> favorite-nick;
+    in-out property <string> favorite-password;
+    in-out property <string> favorite-encoding;
+    in-out property <string> favorite-backups;
+    in-out property <bool> favorite-autoconnect;
     in-out property <bool> only-favorites;
     in-out property <bool> detect-encoding;
     in-out property <Entry> member;
@@ -287,24 +351,46 @@ export component MainWindow inherits Window {
                     Hint { text: root.detail; width: 104px; }
                     Field { value <=> root.filter; hint: "Название, страна или адрес"; icon: @image-url("icons/search.svg"); }
                     ComboBox { width: 150px; model: ["Все протоколы", "NMDC", "ADC"]; current-index <=> root.protocol; }
+                    if root.page == 0: ComboBox {
+                        width: 156px; model: root.catalog-sources; current-index <=> root.catalog-source;
+                        selected(_) => { root.action("redraw",""); }
+                    }
                     if root.page == 0: Tool { icon: @image-url("icons/refresh-cw.svg"); label: root.busy ? "Загрузка…" : "Обновить"; enabled: !root.busy; clicked => { root.action("refresh",""); } }
                     if root.page == 1: Tool { icon: @image-url("icons/plus.svg"); label: "Добавить адрес"; clicked => { root.action("favorite", root.address); } }
                 }
                 if root.page == 3: VerticalLayout {
                     padding: 12px; spacing: 8px;
-                    HorizontalLayout { spacing: 8px;
+                    ScrollView {
+                        height: 34px; vertical-scrollbar-policy: always-off;
+                        HorizontalLayout { spacing: 4px; alignment: start;
+                            for tab in root.search-tabs: HorizontalLayout { spacing: 0px;
+                                Tool { label: tab.title; active: tab.selected && !root.search-spy-mode; plain: true; clicked => { root.search-spy-mode = false; root.action("switch-search-tab", tab.key); } }
+                                if root.search-tabs.length > 1: Tool { icon: @image-url("icons/x.svg"); plain: true; clicked => { root.action("close-search-tab", tab.key); } }
+                            }
+                            Tool { icon: @image-url("icons/plus.svg"); label: "Новый поиск"; plain: true; clicked => { root.search-spy-mode = false; root.action("new-search-tab", ""); } }
+                            Tool { icon: @image-url("icons/eye.svg"); label: "Шпион поиска"; active: root.search-spy-mode; plain: true; clicked => { root.search-spy-mode = !root.search-spy-mode; root.action("redraw", ""); } }
+                        }
+                    }
+                    if !root.search-spy-mode: HorizontalLayout { spacing: 8px;
                         Field { value <=> root.query; hint: "Название файла или TTH"; icon: @image-url("icons/search.svg"); accepted => { root.action("search",self.value); } }
                         if root.history.length > 0: ComboBox { model: root.history; current-index: 0; width: 136px; selected(s) => { if s != "История" { root.query = s; } } }
                         ComboBox { model: root.targets; current-value <=> root.search-hub; width: 165px; }
                         Tool { label: "Найти"; icon: @image-url("icons/search.svg"); primary: true; clicked => { root.action("search",root.query); } }
                         Tool { label: "Очистить"; clicked => { root.action("clear",""); } }
                     }
-                    HorizontalLayout { spacing: 8px;
+                    if !root.search-spy-mode: HorizontalLayout { spacing: 8px;
                         ComboBox { width: 146px; model: ["Любой тип", "Аудио", "Видео", "Архивы", "Документы", "Изображения"]; current-index <=> root.file-type; }
                         Field { width: 92px; value <=> root.min-size; hint: "От, МиБ"; }
                         Field { width: 92px; value <=> root.max-size; hint: "До, МиБ"; }
                         CheckBox { text: "Свободный слот"; checked <=> root.free-only; }
                         Field { value <=> root.filter; hint: "Фильтр результатов"; }
+                        Hint { text: root.detail; width: 92px; }
+                    }
+                    if root.search-spy-mode: HorizontalLayout { spacing: 8px;
+                        CheckBox { text: "Скрывать TTH"; checked <=> root.search-spy-ignore-tth; toggled => { root.action("redraw", ""); } }
+                        Tool { label: root.search-spy-paused ? "Продолжить" : "Пауза"; clicked => { root.action("spy-toggle-pause", ""); } }
+                        Tool { label: "Очистить"; clicked => { root.action("spy-clear", ""); } }
+                        Field { value <=> root.filter; hint: "Фильтр запросов"; }
                         Hint { text: root.detail; width: 92px; }
                     }
                 }
@@ -323,14 +409,15 @@ export component MainWindow inherits Window {
                     HorizontalLayout { spacing: 6px;
                         Tool { icon: @image-url("icons/arrow-left.svg"); enabled: root.folder != "/"; clicked => { root.action("up",""); } }
                         Label { text: root.folder; }
-                        Tool { label: "Скачать файлы папки"; clicked => { root.action("batch",""); } }
+                        CheckBox { text: "Только новые (нет у меня)"; checked <=> root.filelist-only-new; toggled => { root.action("redraw",""); } }
+                        Tool { label: "Скачать папку целиком"; clicked => { root.action("batch",""); } }
                     }
                 }
                 Rule {}
                 Rectangle {
                     height: 32px; background: Ink.bg;
                     HorizontalLayout { padding-left: 16px; padding-right: 10px; spacing: 12px;
-                        for title[i] in [root.catalog ? "Хаб и адрес" : "Имя файла", root.catalog ? "Участники" : "Размер", root.catalog ? "Объём" : root.page == 3 ? "Источники" : root.page == 5 ? "Тип" : "Состояние", root.catalog ? "Страна" : root.page == 3 ? "Слоты" : root.page == 5 ? "" : root.transfers-page == 0 ? "Приоритет" : root.transfers-page == 3 ? "Пользователь" : "Скорость"]: Rectangle {
+                        for title[i] in [root.catalog ? "Хаб и адрес" : root.page == 3 && root.search-spy-mode ? "Поисковый запрос" : "Имя файла", root.catalog ? "Участники" : root.page == 3 && root.search-spy-mode ? "Тип" : "Размер", root.catalog ? "Объём" : root.page == 3 && root.search-spy-mode ? "Повторы" : root.page == 3 ? "Источники" : root.page == 5 ? "Тип" : "Состояние", root.catalog ? "Страна" : root.page == 3 && root.search-spy-mode ? "Время" : root.page == 3 ? "Слоты" : root.page == 5 ? "" : root.transfers-page == 0 ? "Приоритет" : root.transfers-page == 3 ? "Пользователь" : "Скорость"]: Rectangle {
                             horizontal-stretch: i == 0 ? 1 : 0;
                             min-width: i == 0 ? 100px : 104px;
                             max-width: i == 0 ? 9999px : 104px;
@@ -367,10 +454,13 @@ export component MainWindow inherits Window {
                                 Label { width: 104px; text: row.third; color: Ink.dim; }
                                 HorizontalLayout { width: 175px; padding-top: (root.row-height - 32px) / 2; padding-bottom: (root.row-height - 32px) / 2; spacing: 4px; alignment: start;
                                     if root.catalog: Tool { plain: true; icon: @image-url("icons/star.svg"); ink: row.selected ? #dc9212 : Ink.dim; active: row.selected; clicked => { root.row-action("star",i); } }
+                                    if root.page == 1: Tool { plain: true; icon: @image-url("icons/settings-2.svg"); clicked => { root.row-action("edit-favorite",i); } }
+                                    if root.catalog && row.secure-address != "" && row.secure-address != row.key: Tool { label: "TLS"; plain: true; clicked => { root.action("connect",row.secure-address); } }
                                     if root.catalog: Tool { label: "Войти"; icon: @image-url("icons/plug-zap.svg"); plain: true; ink: Ink.blue; clicked => { root.row-action("open",i); } }
                                     if root.page == 3 || root.page == 5: Tool { label: row.mark; enabled: row.mark != ""; clicked => { root.row-action("open",i); } }
-                                    if root.page == 3 && row.mark != "": Tool { icon: @image-url("icons/folder-open.svg"); clicked => { root.row-action("save",i); } }
-                                    if root.page == 4 && root.transfers-page == 0: Tool { label: "Приоритет"; clicked => { root.row-action("priority",i); } }
+                                    if root.page == 3 && !root.search-spy-mode && row.mark != "": Tool { icon: @image-url("icons/folder-open.svg"); clicked => { root.row-action("save",i); } }
+                                    if root.page == 4 && root.transfers-page == 0: Tool { label: row.tone <= 0 ? "Пуск" : "Пауза"; clicked => { root.row-action("pause-queue",i); } }
+                                    if root.page == 4 && root.transfers-page == 0: Tool { label: "Приоритет"; enabled: row.tone > 0; clicked => { root.row-action("priority",i); } }
                                     if root.page == 4 && root.transfers-page == 0: Tool { icon: @image-url("icons/trash-2.svg"); clicked => { root.row-action("remove",i); } }
                                     if root.page == 4 && root.transfers-page == 3: Tool { label: "Открыть папку"; clicked => { root.row-action("open",i); } }
                                     if (root.page == 3 && row.key != "") || root.catalog: Tool { plain: true; icon: @image-url("icons/share-2.svg"); clicked => { root.row-action("copy",i); } }
@@ -393,6 +483,16 @@ export component MainWindow inherits Window {
                         Field { width: 185px; hint: "Поиск по чату"; value <=> root.chat-filter; }
                     }
                     Rule {}
+                    if root.private-tabs.length > 0: ScrollView {
+                        height: 36px; vertical-scrollbar-policy: always-off;
+                        HorizontalLayout { padding: 3px; spacing: 4px; alignment: start;
+                            Tool { label: "Общий чат"; active: root.recipient == ""; plain: true; clicked => { root.action("public", ""); } }
+                            for tab in root.private-tabs: HorizontalLayout { spacing: 0px;
+                                Tool { label: tab.title; active: tab.selected; plain: true; clicked => { root.action("pm-tab", tab.key); } }
+                                Tool { icon: @image-url("icons/x.svg"); plain: true; clicked => { root.action("close-pm-tab", tab.key); } }
+                            }
+                        }
+                    }
                     chat := ListView {
                         changed content-height => { self.content-y = min(0px,self.visible-height - self.content-height); }
                         for m[i] in root.messages: Rectangle {
@@ -407,11 +507,11 @@ export component MainWindow inherits Window {
                                     }
                                     body := Text { text: m.title; wrap: word-wrap; font-size: 13px; color: Ink.fg; }
                                 }
-                                if m.key != "": Tool { label: "В очередь"; clicked => { root.action("connect",m.key); } }
+                                if m.key != "": Tool { label: "В очередь"; clicked => { root.action("chat-magnet",m.key); } }
                             }
                         }
                     }
-                    if root.recipient != "": Tool { label: "Лично · " + root.recipient; icon: @image-url("icons/x.svg"); clicked => { root.action("public",""); } }
+
                     HorizontalLayout { padding: 9px; spacing: 6px;
                         Field { value <=> root.draft; hint: "Сообщение"; accepted => { root.action("send",self.value); } }
                         Tool { icon: @image-url("icons/paperclip.svg"); clicked => { root.action("attach",""); } }
@@ -425,15 +525,42 @@ export component MainWindow inherits Window {
                     HorizontalLayout { spacing: 7px; height: 32px;
                         Glyph { source: @image-url("icons/users.svg"); colorize: Ink.blue; }
                         Label { text: "Участники · " + root.users.length; font-weight: 650; horizontal-stretch: 1; }
+                        Tool { icon: @image-url("icons/refresh-cw.svg"); plain: true; clicked => { root.action("refresh-members",""); } }
+                        Tool { label: "Столбцы"; plain: true; active: root.user-cols-open; clicked => { root.user-cols-open = !root.user-cols-open; } }
                         Tool { icon: @image-url("icons/star.svg"); plain: true; active: root.only-favorites; clicked => { root.only-favorites = !root.only-favorites; root.action("redraw",""); } }
                     }
-                    Field { value <=> root.user-filter; hint: "Ник, описание или страна"; icon: @image-url("icons/search.svg"); }
+                    if root.user-cols-open: HorizontalLayout { spacing: 6px; height: 28px;
+                        CheckBox { text: "Шара"; checked <=> root.col-share; toggled => { root.save-layout(); } }
+                        CheckBox { text: "Страна"; checked <=> root.col-country; toggled => { root.save-layout(); } }
+                        CheckBox { text: "IP"; checked <=> root.col-ip; toggled => { root.save-layout(); } }
+                        CheckBox { text: "Клиент"; checked <=> root.col-client; toggled => { root.save-layout(); } }
+                        CheckBox { text: "Опис."; checked <=> root.col-desc; toggled => { root.save-layout(); } }
+                    }
+                    Field { value <=> root.user-filter; hint: "Ник, IP, клиент, описание или страна"; icon: @image-url("icons/search.svg"); }
                     HorizontalLayout { height: 23px; spacing: 6px; padding-right: 6px;
-                        for header[i] in ["Ник","Шара","Страна"]: Rectangle {
-                            min-width: i == 0 ? 80px : i == 1 ? 80px : 54px;
-                            max-width: i == 0 ? 10000px : i == 1 ? 80px : 54px;
-                            Hint { width: 100%; text: header + (root.user-sort == i ? " ↑" : root.user-sort == i + 3 ? " ↓" : ""); }
-                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == i ? i + 3 : i; root.action("redraw",""); } }
+                        Rectangle { min-width: 72px; horizontal-stretch: 1;
+                            Hint { width: 100%; text: "Ник" + (root.user-sort == 0 ? " ↑" : root.user-sort == 6 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 0 ? 6 : 0; root.action("redraw",""); } }
+                        }
+                        if root.col-share: Rectangle { width: 66px;
+                            Hint { width: 100%; text: "Шара" + (root.user-sort == 1 ? " ↑" : root.user-sort == 7 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 1 ? 7 : 1; root.action("redraw",""); } }
+                        }
+                        if root.col-country: Rectangle { width: 44px;
+                            Hint { width: 100%; text: "Страна" + (root.user-sort == 2 ? " ↑" : root.user-sort == 8 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 2 ? 8 : 2; root.action("redraw",""); } }
+                        }
+                        if root.col-ip: Rectangle { width: 92px;
+                            Hint { width: 100%; text: "IP" + (root.user-sort == 3 ? " ↑" : root.user-sort == 9 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 3 ? 9 : 3; root.action("redraw",""); } }
+                        }
+                        if root.col-client: Rectangle { width: 84px;
+                            Hint { width: 100%; text: "Клиент" + (root.user-sort == 4 ? " ↑" : root.user-sort == 10 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 4 ? 10 : 4; root.action("redraw",""); } }
+                        }
+                        if root.col-desc: Rectangle { width: 96px;
+                            Hint { width: 100%; text: "Описание" + (root.user-sort == 5 ? " ↑" : root.user-sort == 11 ? " ↓" : ""); }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.user-sort = root.user-sort == 5 ? 11 : 5; root.action("redraw",""); } }
                         }
                     }
                     Rule {}
@@ -444,8 +571,11 @@ export component MainWindow inherits Window {
                             VerticalLayout { alignment: center; Avatar { item: user; diameter: root.compact ? 21px : 26px; } }
                             if user.favorite || user.muted: Glyph { width: 14px; source: user.muted ? @image-url("icons/eye-off.svg") : @image-url("icons/star.svg"); colorize: user.muted ? Ink.dim : #da971d; }
                             Label { text: user.title; horizontal-stretch: 1; color: user.muted ? Ink.dim : user.role == "op" ? Ink.blue : Ink.fg; }
-                            Hint { text: user.first; width: 80px; }
-                            Hint { text: user.second; width: 54px; }
+                            if root.col-share: Hint { text: user.first; width: 66px; }
+                            if root.col-country: Hint { text: user.second; width: 44px; }
+                            if root.col-ip: Hint { text: user.third; width: 92px; }
+                            if root.col-client: Hint { text: user.client; width: 84px; }
+                            if root.col-desc: Hint { text: user.detail; width: 96px; }
                         }
                         u := TouchArea {
                             mouse-cursor: pointer;
@@ -474,10 +604,10 @@ export component MainWindow inherits Window {
                 Rectangle { width: 205px; background: Ink.bg;
                     ScrollView { VerticalLayout { padding: 14px; spacing: 5px; alignment: start;
                         Heading { text: "Настройки"; height: 38px; }
-                        for name[i] in ["Профиль","Подключение","Загрузки и отдача","Общие папки","Интерфейс","Дополнительно","Импорт","О программе"]: Rectangle {
+                        for name[i] in ["Профиль","Подключение","Загрузки и отдача","Общие папки","Интерфейс","Дополнительно","Импорт","О программе","Диагностика"]: Rectangle {
                             height: 33px; border-radius: 6px;
                             background: root.section == i || sel.has-hover ? Ink.tint : transparent;
-                            Glyph { x: 10px; height: 33px; source: [@image-url("icons/user-round.svg"),@image-url("icons/cable.svg"),@image-url("icons/download.svg"),@image-url("icons/folder.svg"),@image-url("icons/palette.svg"),@image-url("icons/sliders-horizontal.svg"),@image-url("icons/import.svg"),@image-url("icons/circle-help.svg")][i]; colorize: root.section == i ? Ink.blue : Ink.dim; }
+                            Glyph { x: 10px; height: 33px; source: [@image-url("icons/user-round.svg"),@image-url("icons/cable.svg"),@image-url("icons/download.svg"),@image-url("icons/folder.svg"),@image-url("icons/palette.svg"),@image-url("icons/sliders-horizontal.svg"),@image-url("icons/import.svg"),@image-url("icons/circle-help.svg"),@image-url("icons/network.svg")][i]; colorize: root.section == i ? Ink.blue : Ink.dim; }
                             Label { x: 36px; width: parent.width - 39px; text: name; color: root.section == i ? Ink.blue : Ink.fg; font-weight: 550; }
                             sel := TouchArea { clicked => { root.section = i; root.action("redraw",""); } }
                         }
@@ -489,9 +619,24 @@ export component MainWindow inherits Window {
                             padding: 20px; padding-right: max(20px, root.width - 1060px); spacing: 12px; alignment: start;
                             if root.section == 0: VerticalLayout { spacing: 8px;
                                 Heading { text: "Личные данные"; }
+                                HorizontalLayout { spacing: 10px; height: 56px;
+                                    Avatar { item: { picture: root.profile-avatar, mark: "?" }; diameter: 48px; }
+                                    VerticalLayout { alignment: center; spacing: 4px;
+                                        Label { text: "Аватар NMDC"; }
+                                        HorizontalLayout { alignment: start; spacing: 5px;
+                                            Tool { label: "Выбрать"; clicked => { root.action("choose-profile-avatar",""); } }
+                                            if root.profile-avatar.width > 0: Tool { label: "Удалить"; clicked => { root.action("clear-profile-avatar",""); } }
+                                        }
+                                    }
+                                }
                                 Label { text: "Ник"; } Field { value <=> root.nick; }
                                 Label { text: "Описание"; } Field { value <=> root.description; }
                                 Label { text: "Электронная почта"; } Field { value <=> root.email; }
+                                CheckBox { text: "Статус «Отошёл»"; checked <=> root.away; }
+                                if root.away: Field { value <=> root.away-message; hint: "Автоответ на личные сообщения"; }
+                                Label { text: "Публичный адрес FDCX"; }
+                                Field { value <=> root.fdcx-address; hint: "Пусто, чтобы не публиковать адрес"; }
+                                if root.fdcx-address != "": Field { value <=> root.fdcx-relay; hint: "Ретранслятор FDCX · nmdcs://…?kp=SHA256/…"; }
                             }
                             if root.section == 1: VerticalLayout { spacing: 10px;
                                 Heading { text: "Входящие соединения"; }
@@ -505,8 +650,21 @@ export component MainWindow inherits Window {
                                     Label { text: "UDP"; } Field { value <=> root.udp; }
                                     Label { text: "TLS"; } Field { value <=> root.tls; }
                                 }
+                                CheckBox { text: "Только чат на NMDC-хабах"; checked <=> root.chat-only; }
+                                CheckBox { text: "IPv4 и IPv6 через IP64"; checked <=> root.ip64; }
+                                if root.ip64 && root.mode != 2: HorizontalLayout { spacing: 10px;
+                                    Label { text: "Внешний IPv6"; }
+                                    Field { value <=> root.external-ip6; hint: "Пусто для пассивного IPv6"; }
+                                }
                                 CheckBox { text: "Использовать DHT"; checked <=> root.dht; }
                                 Label { text: "Порт DHT"; } Field { value <=> root.dht-port; }
+                                CheckBox { text: "Использовать прокси SOCKS5 для хабов"; checked <=> root.proxy-enabled; }
+                                if root.proxy-enabled: HorizontalLayout { spacing: 8px;
+                                    Field { value <=> root.proxy-host; hint: "Хост SOCKS5"; }
+                                    Field { width: 80px; value <=> root.proxy-port; hint: "Порт"; }
+                                    Field { value <=> root.proxy-user; hint: "Логин (опц.)"; }
+                                    Field { value <=> root.proxy-pass; hint: "Пароль"; }
+                                }
                                 Hint { text: "Изменения вступят в силу при следующем запуске."; }
                             }
                             if root.section == 2: VerticalLayout { spacing: 9px;
@@ -518,12 +676,21 @@ export component MainWindow inherits Window {
                                 Label { text: "Слоты отдачи"; } Field { value <=> root.slots; }
                                 Label { text: "Лимиты приёма и отдачи, КиБ/с · 0 без ограничений"; }
                                 HorizontalLayout { spacing: 8px; Field { value <=> root.dl-limit; } Field { value <=> root.ul-limit; } }
+                                CheckBox { text: "Автопоиск альтернативных источников (TTH)"; checked <=> root.auto-search; }
+                                CheckBox { text: "Расписание альтернативных лимитов скорости"; checked <=> root.alt-limit; }
+                                if root.alt-limit: HorizontalLayout { spacing: 8px;
+                                    Label { text: "Часы"; } Field { width: 56px; value <=> root.alt-start; }
+                                    Label { text: "—"; } Field { width: 56px; value <=> root.alt-end; }
+                                    Label { text: "Приём/отдача"; } Field { width: 76px; value <=> root.alt-dl; } Field { width: 76px; value <=> root.alt-ul; }
+                                }
                             }
                             if root.section == 3: VerticalLayout { spacing: 8px;
                                 Heading { text: "Общие папки"; }
                                 HorizontalLayout { alignment: start; spacing: 8px;
                                     Tool { label: "Добавить папку…"; primary: true; clicked => { root.action("share",""); } }
                                     Tool { label: "Пересканировать"; clicked => { root.action("scan",""); } }
+                                    Label { text: "Автообновление, мин (0 — вручную)"; }
+                                    Field { width: 72px; value <=> root.share-refresh; }
                                 }
                                 for entry[i] in root.rows: HorizontalLayout { height: 46px; spacing: 8px;
                                     Pair { title: entry.title; detail: entry.detail; }
@@ -533,10 +700,16 @@ export component MainWindow inherits Window {
                             if root.section == 4: VerticalLayout { spacing: 12px;
                                 Heading { text: "Оформление"; }
                                 CheckBox { text: "Тёмная тема"; checked <=> root.dark; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Сворачивать в трей при закрытии окна"; checked <=> root.minimize-to-tray; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Восстанавливать открытые хабы при запуске"; checked <=> root.reopen-hubs; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Уведомления в трее о личных сообщениях"; checked <=> root.notify-pm; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Уведомления в трее о завершении загрузок"; checked <=> root.notify-dl; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Показывать изображения хабов"; checked <=> root.show-hub-images; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Загружать аватары участников чата"; checked <=> root.auto-user-avatars; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Компактные строки таблиц"; checked <=> root.compact; toggled => { root.save-layout(); } }
                                 CheckBox { text: "Нижняя панель передач"; checked <=> root.dock; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Размер в нижней панели"; checked <=> root.dock-size; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Оставшееся время в нижней панели"; checked <=> root.dock-eta; toggled => { root.save-layout(); } }
                             }
                             if root.section == 5: VerticalLayout { spacing: 10px;
                                 Heading { text: "Протоколы и базы данных"; }
@@ -545,11 +718,55 @@ export component MainWindow inherits Window {
                                 CheckBox { text: "Сжатие Zstandard"; checked <=> root.zstd; }
                                 CheckBox { text: "Перекрытие сегментов загрузки"; checked <=> root.overlap; }
                                 Tool { label: "Обновить GeoIP"; clicked => { root.action("geo",""); } }
+                                Rule {}
+                                Heading { text: "IPGuard · Фильтр IP (CIDR)"; }
+                                HorizontalLayout { spacing: 8px;
+                                    Field { value <=> root.ip-rule; hint: "Например, 192.168.1.0/24 или 10.0.0.1"; }
+                                    Tool { label: "Добавить CIDR"; clicked => { root.action("add-ip-rule", root.ip-rule); } }
+                                }
+                                for rule[i] in root.ip-rules: HorizontalLayout { height: 28px; spacing: 8px;
+                                    Label { horizontal-stretch: 1; text: rule; }
+                                    Tool { label: "Удалить"; clicked => { root.action("remove-ip-rule", i); } }
+                                }
+                                Rule {}
+                                Heading { text: "ADL Search · Правила файллистов"; }
+                                HorizontalLayout { spacing: 8px;
+                                    Field { value <=> root.adl-pattern; hint: "Подстрока или регулярное выражение"; }
+                                    CheckBox { text: "Regex"; checked <=> root.adl-regex; }
+                                    Tool { label: "Добавить правило"; clicked => { root.action("add-adl-rule", root.adl-pattern); } }
+                                }
+                                for rule[i] in root.adl-rules: HorizontalLayout { height: 28px; spacing: 8px;
+                                    Label { horizontal-stretch: 1; text: rule; }
+                                    Tool { label: "Удалить"; clicked => { root.action("remove-adl-rule", i); } }
+                                }
                             }
                             if root.section == 6: VerticalLayout { spacing: 10px;
                                 Heading { text: "Импорт из DC++ и EiskaltDC++"; }
                                 Label { text: "Выберите папку с настройками, избранным и очередью XML."; }
                                 Tool { label: "Импортировать из папки…"; clicked => { root.action("import",""); } }
+                            }
+                            if root.section == 8: VerticalLayout { spacing: 10px;
+                                Heading { text: "Журнал подключений"; }
+                                if root.port-summary != "": Hint { text: root.port-summary; }
+                                CheckBox { text: "Сохранять историю общих чатов"; checked <=> root.log-public-chats; toggled => { root.save-layout(); } }
+                                CheckBox { text: "Сохранять историю личных сообщений"; checked <=> root.log-private-chats; toggled => { root.save-layout(); } }
+                                Hint { text: "История хранится локально на этом компьютере"; }
+                                HorizontalLayout { spacing: 8px;
+                                    ComboBox {
+                                        model: root.targets;
+                                        selected(value) => { root.diagnostics-hub = value == "Все хабы" ? "" : value; root.action("redraw",""); }
+                                    }
+                                    ComboBox {
+                                        width: 150px;
+                                        model: ["Все", "Входящие ←", "Исходящие →"];
+                                        current-index <=> root.diagnostics-direction;
+                                        selected(_) => { root.action("redraw",""); }
+                                    }
+                                    Field { value <=> root.diagnostics-filter; hint: "Фильтр журнала"; }
+                                }
+                                Tool { label: "Проверить порты NMDC"; clicked => { root.action("probe-ports",""); } }
+                                if root.diagnostics.length == 0: Label { text: "Событий подключения пока нет"; }
+                                for line in root.diagnostics: Label { text: line; height: 23px; }
                             }
                             if root.section == 7: VerticalLayout { spacing: 10px;
                                 Heading { text: "FrostDC " + root.version; }
@@ -570,25 +787,49 @@ export component MainWindow inherits Window {
             height: min(root.dock-height, root.height * 0.32); background: Ink.surface;
             VerticalLayout {
                 Rectangle { height: 5px; background: Ink.line;
-                    TouchArea { mouse-cursor: row-resize; moved => { if self.pressed { root.dock-height = clamp(root.dock-height + self.pressed-y - self.mouse-y,88px,root.height * 0.36); } } }
+                    TouchArea {
+                        mouse-cursor: row-resize;
+                        property <length> drag-start;
+                        property <length> drag-height;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                self.drag-start = self.absolute-position.y + self.mouse-y;
+                                self.drag-height = min(root.dock-height, root.height * 0.32);
+                            }
+                            if event.kind == PointerEventKind.up { root.save-layout(); }
+                        }
+                        moved => {
+                            if self.pressed {
+                                root.dock-height = clamp(self.drag-height + self.drag-start - self.absolute-position.y - self.mouse-y, 88px, root.height * 0.32);
+                            }
+                        }
+                    }
                 }
-                Rectangle { height: 32px; background: Ink.bg;
-                    HorizontalLayout { padding-left: 14px; padding-right: 8px;
-                        Label { horizontal-stretch: 1; text: "Передачи · " + root.activity.length; font-weight: 600; }
+                HorizontalLayout { height: 32px; padding-left: 14px; padding-right: 8px; spacing: 8px;
+                    Label { horizontal-stretch: 1; text: "Передачи · " + root.activity.length; font-weight: 600; }
+                    ComboBox { width: 145px; model: ["Все передачи", "Загрузки", "Отдачи"]; current-index <=> root.dock-filter; selected(_) => { root.action("redraw",""); } }
+                    Tool { plain: true; icon: @image-url("icons/x.svg"); clicked => { root.dock = false; root.save-layout(); } }
+                }
+                Rectangle { height: 24px; background: Ink.bg;
+                    HorizontalLayout { padding-left: 14px; padding-right: 16px;
+                        Hint { horizontal-stretch: 1; text: "Файл"; }
                         Hint { text: "Прогресс"; width: 210px; }
                         Hint { text: "Пользователь"; width: 155px; }
                         Hint { text: "Скорость"; width: 120px; }
-                        Tool { plain: true; icon: @image-url("icons/x.svg"); clicked => { root.dock = false; root.save-layout(); } }
+                        if root.dock-size: Hint { text: "Размер"; width: 92px; }
+                        if root.dock-eta: Hint { text: "Осталось"; width: 88px; }
                     }
                 }
                 ListView { for t in root.activity: HorizontalLayout {
-                    height: 28px; padding-left: 14px; padding-right: 43px;
-                    Label { horizontal-stretch: 1; text: t.title; }
+                    height: 28px; padding-left: 14px; padding-right: 16px;
+                    Label { horizontal-stretch: 1; text: t.mark + "  " + t.title; }
                     Rectangle { width: 210px; Rectangle { x: 0; width: 184px; height: 6px; border-radius: 3px; background: Ink.line;
                         Rectangle { x: 0; width: parent.width * t.progress; background: Ink.blue; border-radius: 3px; }
                     } }
                     Hint { text: t.first; width: 155px; }
                     Label { text: t.second; width: 120px; }
+                    if root.dock-size: Hint { text: t.third; width: 92px; }
+                    if root.dock-eta: Hint { text: t.detail; width: 88px; }
                 } }
             }
         }
@@ -609,7 +850,7 @@ export component MainWindow inherits Window {
         Rectangle {
             x: clamp(root.menu-x, 6px, root.width - self.width - 6px);
             y: clamp(root.menu-y, 6px, root.height - self.height - 6px);
-            width: 266px; height: 508px; background: Ink.surface;
+            width: 266px; height: min(576px, root.height - 12px); background: Ink.surface;
             border-radius: 8px; border-width: 1px; border-color: Ink.line;
             drop-shadow-blur: 14px; drop-shadow-color: #0003; drop-shadow-offset-y: 3px;
             TouchArea {}
@@ -619,11 +860,13 @@ export component MainWindow inherits Window {
                     Pair { title: root.member.title; detail: root.member.first + "  ·  " + root.member.second + (root.member.role == "op" ? "  ·  Оператор" : root.member.role == "bot" ? "  ·  Бот" : ""); }
                 }
                 Rule {}
-                if !root.command-menu: VerticalLayout { spacing: 2px;
+                if !root.command-menu: ScrollView { VerticalLayout { spacing: 2px;
                 for option in [
                     {id:"pm", label:"Личное сообщение", icon:@image-url("icons/message-square.svg")},
                     {id:"get-list", label:"Получить файллист", icon:@image-url("icons/download.svg")},
                     {id:"browse-list", label:"Просмотреть файллист", icon:@image-url("icons/folder-open.svg")},
+                    {id:"pm-direct", label:"Прямой личный чат", icon:@image-url("icons/message-square.svg")},
+                    {id:"fdcx-verify", label:"Проверить адрес FDCX", icon:@image-url("icons/info.svg")},
                     {id:"get-avatar", label:"Загрузить аватар", icon:@image-url("icons/user-round.svg")},
                     {id:"grant-slot", label:"Выдать слот на час", icon:@image-url("icons/upload.svg")},
                     {id:"hub-commands", label:"Команды хаба", icon:@image-url("icons/list-ordered.svg")},
@@ -642,13 +885,14 @@ export component MainWindow inherits Window {
                         Label { text: option.label; horizontal-stretch: 1; }
                     }
                     choose := TouchArea {
-                        enabled: (option.id != "hub-commands" || root.user-commands.length > 0) && (option.id != "grant-slot" || root.member.third != "") && (option.id != "get-avatar" || root.member.avatar-available) && (option.id != "ip" || root.member.third != "") && (option.id != "cid" || root.member.number != "");
+                        enabled: (option.id != "hub-commands" || root.user-commands.length > 0) && (option.id != "grant-slot" || root.member.third != "") && (option.id != "get-avatar" || root.member.avatar-available) && (option.id != "fdcx-verify" || root.member.fdcx-available) && (option.id != "ip" || root.member.third != "") && (option.id != "cid" || root.member.number != "");
                         mouse-cursor: pointer;
                         clicked => {
                             if option.id == "hub-commands" { root.command-menu = true; }
                             else { root.menu-open = false; root.action(option.id, root.member.key); }
                         }
                     }
+                }
                 }
                 }
                 if root.command-menu: VerticalLayout {
@@ -682,6 +926,40 @@ export component MainWindow inherits Window {
                     alignment: end; spacing: 6px;
                     Tool { label: "Отмена"; clicked => { root.action("command-cancel", ""); } }
                     Tool { label: "Продолжить"; primary: true; clicked => { root.action("command-answer", ""); } }
+                }
+            }
+        }
+    }
+
+    if root.favorite-editor: Rectangle {
+        background: #0007;
+        TouchArea {}
+        Rectangle {
+            width: min(530px, parent.width - 30px); height: min(472px, parent.height - 30px);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            border-radius: 8px; border-width: 1px; border-color: Ink.line; background: Ink.surface;
+            VerticalLayout { padding: 18px; spacing: 10px;
+                Heading { text: "Избранный хаб"; height: 28px; }
+                ScrollView {
+                    VerticalLayout { spacing: 7px; alignment: start;
+                        Label { text: "Название и адрес"; }
+                        Field { value <=> root.favorite-name; hint: "Название"; }
+                        Field { value <=> root.favorite-address; hint: "Адрес"; }
+                        Label { text: "Данные для входа"; }
+                        HorizontalLayout { spacing: 8px;
+                            Field { value <=> root.favorite-nick; hint: "Ник по умолчанию"; }
+                            Field { value <=> root.favorite-password; hint: "Пароль"; mask-input: true; }
+                        }
+                        Label { text: "Резервные адреса через запятую"; }
+                        Field { value <=> root.favorite-backups; hint: "Резервные адреса"; }
+                        Label { text: "Кодировка NMDC"; }
+                        Field { value <=> root.favorite-encoding; hint: "По настройкам приложения"; }
+                        CheckBox { text: "Подключать при запуске"; checked <=> root.favorite-autoconnect; }
+                    }
+                }
+                HorizontalLayout { alignment: end; spacing: 8px;
+                    Tool { label: "Отмена"; clicked => { root.favorite-password = ""; root.favorite-editor = false; } }
+                    Tool { label: "Сохранить"; primary: true; clicked => { root.action("save-favorite", ""); } }
                 }
             }
         }

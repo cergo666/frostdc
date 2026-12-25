@@ -48,6 +48,10 @@ impl IpFilter {
         true
     }
 
+    pub fn clear(&mut self) {
+        self.rules.clear();
+    }
+
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
         self.rules
             .iter()

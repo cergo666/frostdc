@@ -13,7 +13,10 @@ pub mod sudp;
 pub mod tiger;
 mod tiger_sboxes;
 
-pub use adc::{compute_keyprint, verify_keyprint, AdcCommand, AdcMessage, AdcType};
+pub use adc::{
+    adc_gpa_password_hash, compute_keyprint, sega_group_extensions, sega_matches_extension,
+    verify_keyprint, AdcCommand, AdcMessage, AdcType,
+};
 pub use base32::{decode_base32, encode_base32, Hash192};
 pub use bloom::HashBloom;
 pub use cid::{Cid, Pid};

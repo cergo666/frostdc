@@ -181,7 +181,7 @@ fn check_layouts() {
         ui.set_dark(dark);
         for (w, h) in [(955, 580), (1220, 770), (1920, 1080)] {
             window.set_size(PhysicalSize::new(w, h));
-            for i in 0..17 {
+            for i in 0..18 {
                 let page = match i {
                     0..=3 => i,
                     4..=7 => 4,
@@ -205,7 +205,12 @@ fn check_layouts() {
                 slint::platform::update_timers_and_animations();
                 let pic = ui.window().take_snapshot().unwrap();
                 assert_eq!((pic.width(), pic.height()), (w, h));
-                assert!(pic.as_bytes().chunks_exact(4).any(|p| p[0] != p[2]));
+                assert!(pic
+                    .as_bytes()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[0] != p[2]));
                 if let Some(path) = &capture {
                     fs::write(
                         path.join(format!("{}-{w}-{i}.raw", dark as u8)),
@@ -236,7 +241,7 @@ fn check_layouts() {
                     let action = Rc::new(std::cell::RefCell::new(String::new()));
                     let received = action.clone();
                     ui.on_action(move |cmd, _| *received.borrow_mut() = cmd.to_string());
-                    let menu_top = 280f32.min(h as f32 - 514.);
+                    let menu_top = 280f32.min(h as f32 - 576f32.min(h as f32 - 12.) - 6.);
                     for (index, expected) in
                         ["pm", "get-list", "browse-list"].into_iter().enumerate()
                     {

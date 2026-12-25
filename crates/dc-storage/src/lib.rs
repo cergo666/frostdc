@@ -9,12 +9,13 @@ pub mod migrate;
 pub mod paths;
 
 pub use config::{
-    AppConfig, FavoriteHub, FavoriteUser, IncomingMode, DEFAULT_DHT_BOOTSTRAP_URLS,
+    AdlRuleRecord, AppConfig, FavoriteHub, FavoriteUser, IncomingMode, DEFAULT_DHT_BOOTSTRAP_URLS,
     DEFAULT_EXTERNAL_IP_V4_URLS, DEFAULT_EXTERNAL_IP_V6_URLS, DEFAULT_GEOIP_URLS,
     DEFAULT_HUBLIST_SERVERS,
 };
 pub use db::{
-    FinishedTransfer, HashedFileRecord, QueueItemRecord, QueueSourceRecord, ShareRoot, Storage,
+    ChatHistoryRecord, FinishedTransfer, HashedFileRecord, QueueItemRecord, QueueSourceRecord,
+    ShareRoot, Storage,
 };
 pub use filelist::{DirectoryNode, FileEntry, FileListFormat};
 pub use hasher::{HashProgress, ShareIndexer, TempShareEntry};

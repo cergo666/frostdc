@@ -23,8 +23,16 @@ pub async fn map_upnp_ports(
     dht_port: u16,
 ) -> UpnpResult {
     let mut res = UpnpResult::default();
+    let local_ip = match detect_local_ipv4() {
+        Some(ip) => ip,
+        None => {
+            res.errors.push("could not determine local IPv4".into());
+            return res;
+        }
+    };
     let gw = match igd_next::aio::tokio::search_gateway(SearchOptions {
         timeout: Some(Duration::from_secs(3)),
+        bind_addr: SocketAddr::V4(SocketAddrV4::new(local_ip, 0)),
         ..Default::default()
     })
     .await
@@ -39,14 +47,6 @@ pub async fn map_upnp_ports(
     if let Ok(ip) = gw.get_external_ip().await {
         res.external_ip = Some(ip);
     }
-
-    let local_ip = match detect_local_ipv4() {
-        Some(ip) => ip,
-        None => {
-            res.errors.push("could not determine local IPv4".into());
-            return res;
-        }
-    };
 
     let mappings = [
         ("TCP", PortMappingProtocol::TCP, tcp_port),
@@ -63,10 +63,41 @@ pub async fn map_upnp_ports(
         let local_addr = SocketAddr::V4(SocketAddrV4::new(local_ip, port));
         match gw.add_port(proto, port, local_addr, 3600, &desc).await {
             Ok(()) => res.mapped_ports.push((label.to_string(), port)),
-            Err(e) => res.errors.push(format!("{label}:{port}: {e}")),
+            Err(first_err) => match gw.add_port(proto, port, local_addr, 0, &desc).await {
+                Ok(()) => res.mapped_ports.push((label.to_string(), port)),
+                Err(e) => res
+                    .errors
+                    .push(format!("{label}:{port}: {first_err} / {e}")),
+            },
         }
     }
     res
+}
+
+/// Removes previously mapped UPnP IGD ports on shutdown.
+pub async fn unmap_upnp_ports(tcp_port: u16, tls_port: u16, udp_port: u16, dht_port: u16) {
+    let bind_addr = detect_local_ipv4()
+        .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, 0)))
+        .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0)));
+    let Ok(gw) = igd_next::aio::tokio::search_gateway(SearchOptions {
+        timeout: Some(Duration::from_secs(2)),
+        bind_addr,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    for (proto, port) in [
+        (PortMappingProtocol::TCP, tcp_port),
+        (PortMappingProtocol::TCP, tls_port),
+        (PortMappingProtocol::UDP, udp_port),
+        (PortMappingProtocol::UDP, dht_port),
+    ] {
+        if port != 0 {
+            let _ = gw.remove_port(proto, port).await;
+        }
+    }
 }
 
 fn detect_local_ipv4() -> Option<std::net::Ipv4Addr> {
@@ -177,4 +208,25 @@ pub async fn connect_socks5(
     }
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "queries the local LAN UPnP IGD router"]
+    async fn upnp_router_mapping_roundtrip() {
+        let res = map_upnp_ports(43211, 43212, 43213, 0).await;
+        println!(
+            "UPnP result: external_ip={:?}, mapped={:?}, errors={:?}",
+            res.external_ip, res.mapped_ports, res.errors
+        );
+        unmap_upnp_ports(43211, 43212, 43213, 0).await;
+        assert!(
+            !res.mapped_ports.is_empty(),
+            "UPnP mapping failed: {:?}",
+            res.errors
+        );
+    }
 }

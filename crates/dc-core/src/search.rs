@@ -1,6 +1,6 @@
 //! Unified search types (hub `RES`/`$SR`, `SUDP`, DHT) and `AdlSearch` regex rules.
 
-use dc_storage::FileEntry;
+use dc_storage::{AdlRuleRecord, DirectoryNode, FileEntry};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,67 @@ impl AdlSearchRule {
     }
 }
 
+/// Applies enabled `AdlRuleRecord`s to a filelist tree, appending a virtual `«ADL Search»` folder
+/// with matching files grouped by target folder.
+pub fn apply_adl_rules(tree: &DirectoryNode, rules: &[AdlRuleRecord]) -> DirectoryNode {
+    let active: Vec<AdlSearchRule> = rules
+        .iter()
+        .filter(|r| r.enabled && !r.pattern.trim().is_empty())
+        .map(|r| AdlSearchRule {
+            name: r.name.clone(),
+            pattern: r.pattern.clone(),
+            is_regex: r.is_regex,
+            min_size: r.min_size,
+            max_size: r.max_size,
+            target_folder: if r.target_folder.trim().is_empty() {
+                if r.name.trim().is_empty() {
+                    r.pattern.clone()
+                } else {
+                    r.name.clone()
+                }
+            } else {
+                r.target_folder.clone()
+            },
+            enabled: true,
+        })
+        .collect();
+    if active.is_empty() {
+        return tree.clone();
+    }
+
+    let mut out = tree.clone();
+    let mut adl_root = DirectoryNode::new("«ADL Search»");
+    fn visit(node: &DirectoryNode, active: &[AdlSearchRule], adl_root: &mut DirectoryNode) {
+        for file in &node.files {
+            for rule in active {
+                if rule.matches(file) {
+                    let folder = if let Some(existing) = adl_root
+                        .dirs
+                        .iter_mut()
+                        .find(|d| d.name == rule.target_folder)
+                    {
+                        existing
+                    } else {
+                        adl_root.dirs.push(DirectoryNode::new(&rule.target_folder));
+                        adl_root.dirs.last_mut().expect("just pushed")
+                    };
+                    if folder.files.len() < 1000 {
+                        folder.files.push(file.clone());
+                    }
+                }
+            }
+        }
+        for sub in &node.dirs {
+            visit(sub, active, adl_root);
+        }
+    }
+    visit(tree, &active, &mut adl_root);
+    if !adl_root.dirs.is_empty() {
+        out.dirs.insert(0, adl_root);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +170,30 @@ mod tests {
             tth: String::new(),
             timestamp: None,
         }));
+
+        let mut root = DirectoryNode::new("/");
+        let mut sub = DirectoryNode::new("Album");
+        sub.files.push(FileEntry {
+            name: "01 - Intro.flac".into(),
+            size: 5000,
+            tth: "TTH1".into(),
+            timestamp: None,
+        });
+        root.dirs.push(sub);
+        let applied = apply_adl_rules(
+            &root,
+            &[AdlRuleRecord {
+                name: "FLAC".into(),
+                pattern: r"\.flac$".into(),
+                is_regex: true,
+                min_size: None,
+                max_size: None,
+                target_folder: "Lossless".into(),
+                enabled: true,
+            }],
+        );
+        assert_eq!(applied.dirs[0].name, "«ADL Search»");
+        assert_eq!(applied.dirs[0].dirs[0].name, "Lossless");
+        assert_eq!(applied.dirs[0].dirs[0].files[0].name, "01 - Intro.flac");
     }
 }

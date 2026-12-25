@@ -73,7 +73,15 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
     };
     let favorites: HashSet<_> = s.favorites.iter().map(|h| h.address.as_str()).collect();
     let mut list = Vec::new();
+    let source = ui
+        .get_catalog_source()
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| s.config.hublist_servers.get(index));
     for h in &s.public_hubs {
+        if ui.get_page() == 0 && source.is_some_and(|url| h.source_url != *url) {
+            continue;
+        }
         let favorite = favorites.contains(h.address.as_str());
         if (ui.get_page() == 1 && !favorite)
             || !matches(&h.name, &h.address, &h.country, &h.description)
@@ -81,18 +89,31 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
             continue;
         }
         let mut row = hub_row(&h.name, &h.address, &h.description, favorite);
+        row.secure_address = h.secure_address.clone().into();
+        if !h.software.is_empty() {
+            row.detail = format!("{} · {}", row.detail, h.software).into();
+        }
         if ui.get_show_hub_images() {
-            row.picture = state.avatars.get(&h.image_url).cloned().unwrap_or_default();
+            let norm = dc_proto::HubUrl::parse(&h.address)
+                .map(|u| u.normalized())
+                .unwrap_or_else(|_| h.address.clone());
+            let img_url = if !h.image_url.is_empty() {
+                Some(h.image_url.as_str())
+            } else {
+                state
+                    .hub_images
+                    .get(&norm)
+                    .or_else(|| state.hub_images.get(&h.address))
+                    .or_else(|| state.hub_images.get(&h.secure_address))
+                    .map(String::as_str)
+            };
+            if let Some(url) = img_url {
+                row.picture = state.avatars.get(url).cloned().unwrap_or_default();
+            }
         }
         row.first = h.users.to_string().into();
         row.second = format_bytes(h.shared_bytes).into();
-        row.third = match h.country.as_str() {
-            "Russian Federation" => "Россия",
-            "United States" => "США",
-            "United Kingdom" => "Британия",
-            v => v,
-        }
-        .into();
+        row.third = dc_core::geoip::normalize_country(&h.country).1.into();
         row.number = h.shared_bytes.to_string().into();
         list.push(row);
     }
@@ -101,14 +122,31 @@ fn catalog(ui: &MainWindow, state: &crate::app::State, filter: &str) -> Vec<Entr
             if matches(&h.name, &h.address, "", &h.description)
                 && !s.public_hubs.iter().any(|p| p.address == h.address)
             {
-                list.push(hub_row(&h.name, &h.address, &h.description, true));
+                let mut row = hub_row(&h.name, &h.address, &h.description, true);
+                if ui.get_show_hub_images() {
+                    let norm = dc_proto::HubUrl::parse(&h.address)
+                        .map(|u| u.normalized())
+                        .unwrap_or_else(|_| h.address.clone());
+                    if let Some(url) = state
+                        .hub_images
+                        .get(&norm)
+                        .or_else(|| state.hub_images.get(&h.address))
+                    {
+                        row.picture = state.avatars.get(url).cloned().unwrap_or_default();
+                    }
+                }
+                list.push(row);
             }
         }
     }
     list
 }
 
-fn results(ui: &MainWindow, s: &EngineSnapshot, filter: &str) -> Vec<Entry> {
+fn results(
+    ui: &MainWindow,
+    search_items: &[dc_core::SearchResultItem],
+    filter: &str,
+) -> Vec<Entry> {
     let types = [
         "",
         "mp3 flac wav m4a ogg",
@@ -123,7 +161,7 @@ fn results(ui: &MainWindow, s: &EngineSnapshot, filter: &str) -> Vec<Entry> {
     let mut groups = HashMap::<&str, usize>::new();
     let mut rows: Vec<Entry> = Vec::new();
     let mut sources = HashSet::new();
-    for r in &s.search_results {
+    for r in search_items {
         if (ui.get_free_only() && r.free_slots == 0)
             || r.size < min
             || (max > 0 && r.size > max)
@@ -167,7 +205,47 @@ fn results(ui: &MainWindow, s: &EngineSnapshot, filter: &str) -> Vec<Entry> {
             ..Default::default()
         });
     }
+    rows.sort_by(|a, b| {
+        let sa = a.second.parse::<usize>().unwrap_or(0);
+        let sb = b.second.parse::<usize>().unwrap_or(0);
+        let ba = a.number.parse::<u64>().unwrap_or(0);
+        let bb = b.number.parse::<u64>().unwrap_or(0);
+        sb.cmp(&sa)
+            .then_with(|| bb.cmp(&ba))
+            .then_with(|| a.title.cmp(&b.title))
+    });
     rows
+}
+
+fn search_spy_rows(ui: &MainWindow, items: &[dc_core::SearchSpyEntry], filter: &str) -> Vec<Entry> {
+    let ignore_tth = ui.get_search_spy_ignore_tth();
+    let mut rows: Vec<(i64, Entry)> = items
+        .iter()
+        .filter(|e| !(ignore_tth && e.is_tth))
+        .filter(|e| {
+            filter.is_empty()
+                || e.query.to_lowercase().contains(filter)
+                || e.hub_url.to_lowercase().contains(filter)
+        })
+        .map(|e| {
+            (
+                e.last_seen_ts,
+                Entry {
+                    title: e.query.clone().into(),
+                    detail: e.hub_url.clone().into(),
+                    first: if e.is_tth { "TTH" } else { "Текст" }.into(),
+                    second: e.count.to_string().into(),
+                    third: e.last_seen.clone().into(),
+                    key: e.query.clone().into(),
+                    mark: "Найти".into(),
+                    number: e.last_seen_ts.to_string().into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    rows.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn transfers(ui: &MainWindow, s: &EngineSnapshot, engine: &DcEngineHandle) -> Vec<Entry> {
@@ -179,7 +257,22 @@ fn transfers(ui: &MainWindow, s: &EngineSnapshot, engine: &DcEngineHandle) -> Ve
                 title: name(&q.target_path),
                 detail: q.target_path.clone().into(),
                 first: format_bytes(q.size).into(),
-                second: "В очереди".into(),
+                second: if q.priority <= 0 {
+                    "Пауза".into()
+                } else if let Some(active) = s
+                    .transfers
+                    .iter()
+                    .find(|t| t.tth == q.tth && t.direction == "download")
+                {
+                    format!(
+                        "{} из {}",
+                        format_bytes(active.done_bytes),
+                        format_bytes(active.size)
+                    )
+                    .into()
+                } else {
+                    "В очереди".into()
+                },
                 third: match q.priority {
                     4.. => "Высокий",
                     3 => "Обычный",
@@ -245,7 +338,11 @@ pub fn directory<'a>(
     })
 }
 
-fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
+fn files(
+    tree: Option<&dc_storage::DirectoryNode>,
+    filter: &str,
+    own_tths: Option<&HashSet<String>>,
+) -> Vec<Entry> {
     let Some(dir) = tree else { return vec![] };
     let mut rows: Vec<_> = dir
         .dirs
@@ -267,24 +364,61 @@ fn files(tree: Option<&dc_storage::DirectoryNode>, filter: &str) -> Vec<Entry> {
         target_folder: String::new(),
         enabled: true,
     };
-    for f in &dir.files {
-        if !filter.is_empty() && !rule.matches(f) {
-            continue;
-        }
-        rows.push(Entry {
-            title: f.name.clone().into(),
-            detail: f.tth.clone().into(),
-            first: format_bytes(f.size).into(),
-            key: f.tth.clone().into(),
-            number: f.size.to_string().into(),
-            mark: if f.tth.is_empty() {
-                ""
-            } else {
-                "Скачать"
+    let allow = |f: &dc_storage::FileEntry| {
+        own_tths.is_none_or(|owned| f.tth.is_empty() || !owned.contains(&f.tth))
+    };
+    if filter.is_empty() {
+        for f in &dir.files {
+            if !allow(f) {
+                continue;
             }
-            .into(),
-            ..Default::default()
-        });
+            rows.push(Entry {
+                title: f.name.clone().into(),
+                detail: f.tth.clone().into(),
+                first: format_bytes(f.size).into(),
+                key: f.tth.clone().into(),
+                number: f.size.to_string().into(),
+                mark: if f.tth.is_empty() {
+                    ""
+                } else {
+                    "Скачать"
+                }
+                .into(),
+                ..Default::default()
+            });
+        }
+    } else {
+        fn collect_matches(
+            node: &dc_storage::DirectoryNode,
+            rule: &dc_core::AdlSearchRule,
+            own_tths: Option<&HashSet<String>>,
+            rows: &mut Vec<Entry>,
+        ) {
+            for f in &node.files {
+                let is_new =
+                    own_tths.is_none_or(|owned| f.tth.is_empty() || !owned.contains(&f.tth));
+                if is_new && rule.matches(f) && rows.len() < 500 {
+                    rows.push(Entry {
+                        title: f.name.clone().into(),
+                        detail: f.tth.clone().into(),
+                        first: format_bytes(f.size).into(),
+                        key: f.tth.clone().into(),
+                        number: f.size.to_string().into(),
+                        mark: if f.tth.is_empty() {
+                            ""
+                        } else {
+                            "Скачать"
+                        }
+                        .into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            for child in &node.dirs {
+                collect_matches(child, rule, own_tths, rows);
+            }
+        }
+        collect_matches(dir, &rule, own_tths, &mut rows);
     }
     rows
 }
@@ -294,6 +428,17 @@ pub fn member_key(user: &dc_core::OnlineUser) -> &str {
         &user.nick
     } else {
         &user.cid
+    }
+}
+
+fn private_peer(message: &dc_core::ChatMessage) -> Option<&str> {
+    if !message.is_pm {
+        return None;
+    }
+    if message.outgoing {
+        message.to.as_deref()
+    } else {
+        Some(message.from.as_str())
     }
 }
 
@@ -358,12 +503,42 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
     ui.set_activity(model(
         s.transfers
             .iter()
-            .map(|t| Entry {
-                title: t.file_name.clone().into(),
-                first: t.peer_nick.clone().into(),
-                second: format!("{}/с", format_bytes(t.speed_bps)).into(),
-                progress: (t.done_bytes as f32 / t.size.max(1) as f32).min(1.),
-                ..Default::default()
+            .filter(|transfer| match ui.get_dock_filter() {
+                1 => transfer.direction == "download",
+                2 => transfer.direction == "upload",
+                _ => true,
+            })
+            .map(|t| {
+                let remaining = t.size.saturating_sub(t.done_bytes);
+                let eta = if t.speed_bps == 0 {
+                    "—".to_owned()
+                } else {
+                    let seconds = remaining.div_ceil(t.speed_bps);
+                    format!(
+                        "{:02}:{:02}:{:02}",
+                        seconds / 3600,
+                        seconds / 60 % 60,
+                        seconds % 60
+                    )
+                };
+                Entry {
+                    title: std::path::Path::new(&t.file_name)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(&t.file_name)
+                        .into(),
+                    first: t.peer_nick.clone().into(),
+                    second: format!("{}/с", format_bytes(t.speed_bps)).into(),
+                    third: format_bytes(t.size).into(),
+                    detail: eta.into(),
+                    mark: if t.direction == "upload" {
+                        "↑".into()
+                    } else {
+                        "↓".into()
+                    },
+                    progress: (t.done_bytes as f32 / t.size.max(1) as f32).min(1.),
+                    ..Default::default()
+                }
             })
             .collect(),
     ));
@@ -392,6 +567,61 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
             std::iter::once("Все хабы".to_owned())
                 .chain(s.hubs.iter().filter(|h| h.connected).map(|h| h.url.clone())),
         ));
+    }
+    if ui.get_page() == 6 && ui.get_section() == 8 {
+        if !s.upnp_status.is_empty() {
+            let mode_label = match s.config.incoming_mode {
+                dc_storage::IncomingMode::Upnp => "UPnP",
+                dc_storage::IncomingMode::Direct => "Прямой",
+                dc_storage::IncomingMode::Passive => "Пассивный",
+            };
+            let ip4_label = if s.external_ip.is_empty() {
+                "авто"
+            } else {
+                s.external_ip.as_str()
+            };
+            ui.set_port_summary(
+                format!(
+                    "Режим: {mode_label} · IPv4: {ip4_label} · {}",
+                    s.upnp_status
+                )
+                .into(),
+            );
+        }
+        let diag_filter = ui.get_diagnostics_filter().trim().to_lowercase();
+        let diag_dir = ui.get_diagnostics_direction();
+        let records = s
+            .hubs
+            .iter()
+            .filter(|hub| {
+                ui.get_diagnostics_hub().is_empty() || hub.url == ui.get_diagnostics_hub().as_str()
+            })
+            .flat_map(|hub| {
+                hub.diagnostics
+                    .iter()
+                    .rev()
+                    .filter(|line| {
+                        let ok_dir = match diag_dir {
+                            1 => line.contains('←'),
+                            2 => line.contains('→'),
+                            _ => true,
+                        };
+                        ok_dir
+                            && (diag_filter.is_empty()
+                                || line.to_lowercase().contains(&diag_filter)
+                                || hub.name.to_lowercase().contains(&diag_filter))
+                    })
+                    .map(move |line| format!("{} · {line}", hub.name))
+            })
+            .collect::<Vec<_>>();
+        if !ui
+            .get_diagnostics()
+            .iter()
+            .map(|line| line.to_string())
+            .eq(records.iter().cloned())
+        {
+            ui.set_diagnostics(strings(records));
+        }
     }
     let page = ui.get_page();
     let filter = ui.get_filter().trim().to_lowercase();
@@ -436,7 +666,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                     });
                     if (ui.get_only_favorites() && !favorite)
                         || (!query.is_empty()
-                            && ![&u.nick, &u.country, &u.description]
+                            && ![&u.nick, &u.country, &u.ip, &u.client, &u.description]
                                 .iter()
                                 .any(|v| v.to_lowercase().contains(&query)))
                     {
@@ -447,13 +677,16 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 .collect();
             let sort = ui.get_user_sort();
             members.sort_by(|(a, _), (b, _)| {
-                let order = match sort % 3 {
+                let order = match sort % 6 {
                     1 => a.share_bytes.cmp(&b.share_bytes),
                     2 => a.country.cmp(&b.country),
+                    3 => a.ip.cmp(&b.ip),
+                    4 => a.client.cmp(&b.client),
+                    5 => a.description.cmp(&b.description),
                     _ => a.nick.cmp(&b.nick),
                 }
                 .then_with(|| a.nick.cmp(&b.nick));
-                if sort >= 3 {
+                if sort >= 6 {
                     order.reverse()
                 } else {
                     order
@@ -467,6 +700,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                         mark,
                         tone,
                         avatar_available: !u.avatar_tth.is_empty(),
+                        fdcx_available: u.fdcx.is_some(),
                         picture: state
                             .avatars
                             .get(&u.avatar_tth)
@@ -490,9 +724,10 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                         second: if u.country.is_empty() {
                             "—".into()
                         } else {
-                            u.country.clone().into()
+                            dc_core::geoip::normalize_country(&u.country).1.into()
                         },
                         third: u.ip.clone().into(),
+                        client: u.client.clone().into(),
                         ..Default::default()
                     }
                 })
@@ -511,6 +746,38 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 }
                 ui.set_users(model(users));
             }
+            let recipient = ui.get_recipient();
+            let mut tabs: std::collections::BTreeSet<_> = state
+                .pinned_pm
+                .iter()
+                .filter(|(hub, _)| hub == &h.url)
+                .map(|(_, nick)| nick.as_str())
+                .collect();
+            for message in &h.messages {
+                if let Some(peer) = private_peer(message).filter(|peer| !peer.is_empty()) {
+                    let key = (h.url.clone(), peer.to_owned());
+                    if state
+                        .closed_pm
+                        .get(&key)
+                        .is_none_or(|closed| message.timestamp > *closed)
+                        && !state.muted.contains(&key)
+                    {
+                        tabs.insert(peer);
+                    }
+                }
+            }
+            let tabs: Vec<_> = tabs
+                .into_iter()
+                .map(|peer| Entry {
+                    title: peer.into(),
+                    key: peer.into(),
+                    selected: recipient.as_str() == peer,
+                    ..Default::default()
+                })
+                .collect();
+            if !ui.get_private_tabs().iter().eq(tabs.iter().cloned()) {
+                ui.set_private_tabs(model(tabs));
+            }
             let query = ui.get_chat_filter().to_lowercase();
             let nick = s.nick.to_lowercase();
             let avatars: std::collections::HashMap<_, _> = h
@@ -527,6 +794,10 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 .messages
                 .iter()
                 .filter(|m| !state.muted.contains(&(h.url.clone(), m.from.clone())))
+                .filter(|m| match private_peer(m) {
+                    Some(peer) => recipient.as_str() == peer,
+                    None => recipient.is_empty(),
+                })
                 .filter(|m| {
                     query.is_empty()
                         || m.text.to_lowercase().contains(&query)
@@ -565,11 +836,52 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
         }
         return;
     }
+    let tab_entries: Vec<Entry> = state
+        .search_tabs
+        .iter()
+        .map(|tab| Entry {
+            key: tab.id.to_string().into(),
+            title: tab.title.clone().into(),
+            selected: tab.id == state.active_search_tab,
+            ..Default::default()
+        })
+        .collect();
+    if !ui.get_search_tabs().iter().eq(tab_entries.iter().cloned()) {
+        ui.set_search_tabs(model(tab_entries));
+    }
+    let spy_paused = state.engine.search_spy_paused();
+    if ui.get_search_spy_paused() != spy_paused {
+        ui.set_search_spy_paused(spy_paused);
+    }
+
+    let adl_tree = if page == 5 {
+        state.current_dir_with_adl(ui)
+    } else {
+        None
+    };
+
+    let own_tths = (page == 5 && ui.get_filelist_only_new()).then(|| {
+        state
+            .engine
+            .storage()
+            .all_hashed_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.tth)
+            .collect::<HashSet<_>>()
+    });
+
+    let spy_mode = page == 3 && ui.get_search_spy_mode();
     let mut rows = match page {
         0 | 1 => catalog(ui, state, &filter),
-        3 => results(ui, s, &filter),
+        3 if spy_mode => search_spy_rows(ui, &s.search_spy, &filter),
+        3 => results(ui, state.active_search_results(), &filter),
         4 => transfers(ui, s, &state.engine),
-        5 => files(state.current_dir(ui), &ui.get_filter()),
+        5 => files(
+            adl_tree.as_ref().or_else(|| state.current_dir(ui)),
+            &ui.get_filter(),
+            own_tths.as_ref(),
+        ),
         6 if ui.get_section() == 3 => state
             .engine
             .storage()
@@ -592,10 +904,12 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
             let order = match sort % 4 {
                 0 => a.title.cmp(&b.title),
                 1 if page < 2 => numeric(&a.first).cmp(&numeric(&b.first)),
+                1 if spy_mode => a.first.cmp(&b.first),
                 1 => numeric(&a.number).cmp(&numeric(&b.number)),
                 2 if page < 2 => numeric(&a.number).cmp(&numeric(&b.number)),
                 2 if page == 3 => numeric(&a.second).cmp(&numeric(&b.second)),
                 2 => a.second.cmp(&b.second),
+                _ if spy_mode => numeric(&a.number).cmp(&numeric(&b.number)),
                 _ => a.third.cmp(&b.third),
             };
             if sort < 4 {
@@ -614,6 +928,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 0 if ui.get_busy() => "Загрузка хабов",
                 0 => "Каталог пуст",
                 1 => "Нет избранных хабов",
+                3 if spy_mode => "Входящих поисковых запросов пока нет",
                 3 if state.searched => "Пока нет ответов",
                 3 => "Введите поисковый запрос",
                 4 => "Нет передач в этом разделе",
@@ -641,5 +956,61 @@ mod chat_tests {
         assert!(mentions("Привет, Ёж!", "ёж"));
         assert!(!mentions("Ёжик и мой_ёж", "ёж"));
         assert!(!mentions("Служебное сообщение", ""));
+    }
+
+    #[test]
+    fn search_results_sorted_descending_by_sources() {
+        let ui = crate::MainWindow::new().unwrap();
+        ui.set_file_type(0);
+        let mut snap = EngineSnapshot::default();
+        let tth1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string();
+        let tth2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string();
+        snap.search_results = vec![
+            dc_core::SearchResultItem {
+                nick: "u1".into(),
+                cid: "c1".into(),
+                hub_url: "dchub://a:411".into(),
+                file_path: "rare.bin".into(),
+                file_name: "rare.bin".into(),
+                size: 1000,
+                is_dir: false,
+                tth: Some(tth1),
+                free_slots: 1,
+                total_slots: 1,
+                source_kind: "Hub".into(),
+            },
+            dc_core::SearchResultItem {
+                nick: "u1".into(),
+                cid: "c1".into(),
+                hub_url: "dchub://a:411".into(),
+                file_path: "popular.bin".into(),
+                file_name: "popular.bin".into(),
+                size: 500,
+                is_dir: false,
+                tth: Some(tth2.clone()),
+                free_slots: 1,
+                total_slots: 1,
+                source_kind: "Hub".into(),
+            },
+            dc_core::SearchResultItem {
+                nick: "u2".into(),
+                cid: "c2".into(),
+                hub_url: "dchub://b:411".into(),
+                file_path: "popular.bin".into(),
+                file_name: "popular.bin".into(),
+                size: 500,
+                is_dir: false,
+                tth: Some(tth2),
+                free_slots: 1,
+                total_slots: 1,
+                source_kind: "Hub".into(),
+            },
+        ];
+        let rows = results(&ui, &snap.search_results, "");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title.as_str(), "popular.bin");
+        assert_eq!(rows[0].second.as_str(), "2");
+        assert_eq!(rows[1].title.as_str(), "rare.bin");
+        assert_eq!(rows[1].second.as_str(), "1");
     }
 }

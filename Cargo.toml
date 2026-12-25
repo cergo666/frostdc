@@ -61,7 +61,6 @@ toml = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rayon = "1.10"
 walkdir = "2"
-notify = "6"
 directories = "5"
 parking_lot = "0.12"
 chrono = { version = "0.4", features = ["serde"] }
@@ -87,7 +86,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
 strip = "symbols"
 opt-level = 3
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+opt-level = 2

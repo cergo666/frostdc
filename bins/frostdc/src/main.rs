@@ -4,6 +4,7 @@ mod models;
 #[cfg(test)]
 mod screens;
 mod settings;
+mod tray;
 slint::include_modules!();
 
 use anyhow::Result;
