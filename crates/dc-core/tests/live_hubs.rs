@@ -34,24 +34,26 @@ async fn public_login() {
     let folder = tempfile::tempdir().unwrap();
     let paths = AppPaths::discover(Some(folder.path()));
     paths.ensure_dirs().unwrap();
-    let mut config = AppConfig::default();
-    config.nick = format!("FrostDC-{}", std::process::id());
-    config.description = "FrostDC".into();
-    config.download_dir = folder
-        .path()
-        .join("download")
-        .to_string_lossy()
-        .into_owned();
-    config.incomplete_dir = folder
-        .path()
-        .join("incomplete")
-        .to_string_lossy()
-        .into_owned();
-    config.enable_dht = false;
-    config.tcp_port = 0;
-    config.tls_port = 0;
-    config.udp_port = 0;
-    config.auto_update_geoip = false;
+    let config = AppConfig {
+        nick: format!("FrostDC-{}", std::process::id()),
+        description: "FrostDC".into(),
+        download_dir: folder
+            .path()
+            .join("download")
+            .to_string_lossy()
+            .into_owned(),
+        incomplete_dir: folder
+            .path()
+            .join("incomplete")
+            .to_string_lossy()
+            .into_owned(),
+        enable_dht: false,
+        tcp_port: 0,
+        tls_port: 0,
+        udp_port: 0,
+        auto_update_geoip: false,
+        ..Default::default()
+    };
     config.save(&paths.config_file).unwrap();
     let engine = DcEngine::start(paths).await.unwrap();
     let handle = engine.handle();

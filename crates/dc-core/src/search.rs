@@ -112,11 +112,7 @@ pub fn apply_adl_rules(tree: &DirectoryNode, rules: &[AdlRuleRecord]) -> Directo
 
     let mut out = tree.clone();
     let mut adl_root = DirectoryNode::new("«ADL Search»");
-    fn visit(
-        node: &DirectoryNode,
-        active: &[AdlSearchRule],
-        adl_root: &mut DirectoryNode,
-    ) {
+    fn visit(node: &DirectoryNode, active: &[AdlSearchRule], adl_root: &mut DirectoryNode) {
         for file in &node.files {
             for rule in active {
                 if rule.matches(file) {

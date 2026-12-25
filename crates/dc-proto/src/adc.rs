@@ -351,7 +351,10 @@ pub fn verify_keyprint(der_cert: &[u8], expected: &str) -> bool {
 
 /// Computes the ADC 1.0 `PAS` response for a `GPA` challenge:
 /// `Base32(Tiger192(password_utf8 || Base32_decode(gpa_random)))`.
-pub fn adc_gpa_password_hash(password: &str, gpa_random_base32: &str) -> Result<String, ProtoError> {
+pub fn adc_gpa_password_hash(
+    password: &str,
+    gpa_random_base32: &str,
+) -> Result<String, ProtoError> {
     let raw_random = decode_base32(gpa_random_base32.trim())?;
     let mut hasher = TigerHash::new();
     hasher.update(password.as_bytes());
@@ -359,12 +362,18 @@ pub fn adc_gpa_password_hash(password: &str, gpa_random_base32: &str) -> Result<
     Ok(encode_base32(&hasher.finalize()))
 }
 
-const SEGA_AUDIO: &[&str] = &["mp3", "ogg", "flac", "wav", "m4a", "aac", "wma", "opus", "ape"];
+const SEGA_AUDIO: &[&str] = &[
+    "mp3", "ogg", "flac", "wav", "m4a", "aac", "wma", "opus", "ape",
+];
 const SEGA_COMPRESSED: &[&str] = &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "cab"];
-const SEGA_DOCUMENT: &[&str] = &["txt", "pdf", "doc", "docx", "rtf", "odt", "md", "epub", "fb2"];
+const SEGA_DOCUMENT: &[&str] = &[
+    "txt", "pdf", "doc", "docx", "rtf", "odt", "md", "epub", "fb2",
+];
 const SEGA_EXECUTABLE: &[&str] = &["exe", "msi", "bat", "cmd", "sh", "appimage", "deb", "rpm"];
 const SEGA_PICTURE: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "tiff"];
-const SEGA_VIDEO: &[&str] = &["mkv", "mp4", "avi", "mov", "wmv", "webm", "flv", "m4v", "ts"];
+const SEGA_VIDEO: &[&str] = &[
+    "mkv", "mp4", "avi", "mov", "wmv", "webm", "flv", "m4v", "ts",
+];
 
 /// Maps an ADC-EXT `SEGA` `GR` bitmask to its standard file extensions.
 pub fn sega_group_extensions(group_mask: u32) -> Vec<&'static str> {
@@ -439,10 +448,7 @@ mod tests {
         let random_b32 = encode_base32(&[0x11, 0x22, 0x33, 0x44]);
         let pas = adc_gpa_password_hash("secret", &random_b32).unwrap();
         assert_eq!(decode_base32(&pas).unwrap().len(), 24);
-        assert_ne!(
-            pas,
-            adc_gpa_password_hash("other", &random_b32).unwrap()
-        );
+        assert_ne!(pas, adc_gpa_password_hash("other", &random_b32).unwrap());
         assert!(adc_gpa_password_hash("secret", "invalid!").is_err());
 
         assert!(sega_matches_extension(1, "FLAC"));

@@ -375,6 +375,7 @@ impl TransferManager {
         receiver
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fetch_nmdc_incoming(
         &self,
         receiver: tokio::sync::oneshot::Receiver<TcpStream>,
@@ -861,6 +862,7 @@ impl TransferManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn serve_nmdc_requests<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: &mut S,
@@ -1356,6 +1358,7 @@ impl TransferManager {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fetch_nmdc(
         &self,
         addr: SocketAddr,
@@ -1457,6 +1460,7 @@ impl TransferManager {
         Ok(NmdcUploadConnection(&self.active_connections))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn serve_nmdc_incoming(
         &self,
         receiver: tokio::sync::oneshot::Receiver<TcpStream>,
@@ -1482,6 +1486,7 @@ impl TransferManager {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn serve_nmdc_identified(
         &self,
         mut stream: Box<dyn PeerStream>,
@@ -1505,6 +1510,7 @@ impl TransferManager {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn nmdc_nat_transfer(
         &self,
         candidates: Vec<(SocketAddr, SocketAddr, bool)>,
@@ -1603,6 +1609,7 @@ impl TransferManager {
         Err(last_error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn nmdc_download<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: &mut S,
@@ -1786,6 +1793,7 @@ impl TransferManager {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_adc_ccpm(
         &self,
         addr: SocketAddr,
@@ -2279,6 +2287,7 @@ impl TransferManager {
         Ok(bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn receive_nmdc_file<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: &mut S,
@@ -3028,20 +3037,20 @@ async fn serve_adc_ccpm_loop<S: AsyncRead + AsyncWrite + Unpin>(
                 } else {
                     raw
                 };
-                let _ = events.send(crate::engine::EngineEvent::Chat(crate::engine::ChatMessage {
-                    hub_url: hub_url.to_owned(),
-                    from: peer_nick.to_owned(),
-                    to: None,
-                    text,
-                    timestamp: Utc::now().timestamp(),
-                    is_pm: true,
-                    outgoing: false,
-                }));
+                let _ = events.send(crate::engine::EngineEvent::Chat(
+                    crate::engine::ChatMessage {
+                        hub_url: hub_url.to_owned(),
+                        from: peer_nick.to_owned(),
+                        to: None,
+                        text,
+                        timestamp: Utc::now().timestamp(),
+                        is_pm: true,
+                        outgoing: false,
+                    },
+                ));
             }
-            AdcCommand::Pmi => {
-                if msg.has_flag("QU1") {
-                    return Ok(());
-                }
+            AdcCommand::Pmi if msg.has_flag("QU1") => {
+                return Ok(());
             }
             _ => {}
         }

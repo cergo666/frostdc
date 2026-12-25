@@ -305,7 +305,9 @@ fn parse_adc_udp_result(packet: &[u8], routes: &[AdcRoute]) -> Option<SearchResu
     } else {
         let mut matched = None;
         for route in routes.iter().filter(|r| r.until > now) {
-            let Some(key) = route.sudp_key else { continue; };
+            let Some(key) = route.sudp_key else {
+                continue;
+            };
             if let Ok(plain) = sudp_decrypt(&key, packet) {
                 if let Ok(text) = std::str::from_utf8(&plain) {
                     if let Ok(msg) = AdcMessage::parse(text) {
@@ -330,8 +332,14 @@ fn parse_adc_udp_result(packet: &[u8], routes: &[AdcRoute]) -> Option<SearchResu
         .find(|s| !s.is_empty())
         .unwrap_or(&file_path)
         .to_owned();
-    let size = msg.get_named("SI").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let free_slots = msg.get_named("SL").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let size = msg
+        .get_named("SI")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let free_slots = msg
+        .get_named("SL")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let tth = msg.get_named("TR").map(str::to_owned);
     let is_dir = file_path.ends_with('/');
     Some(SearchResultItem {

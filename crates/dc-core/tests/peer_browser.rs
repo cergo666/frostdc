@@ -981,11 +981,15 @@ async fn nmdc_fdcx_matches_address_and_peer_tls_pin() {
             }
             let verified = handle.verify_fdcx_wallet(&url, "Peer").await;
             assert_eq!(handle.snapshot().hubs[0].fdcx.as_ref().unwrap().minimum_tip, 5);
-            assert_eq!(verified.is_ok(), matches);
-            if verified.is_ok() {
-                assert_eq!(verified.unwrap(), ADDRESS);
-            } else {
-                assert!(verified.unwrap_err().to_string().contains("не подтверждён"));
+            match verified {
+                Ok(addr) => {
+                    assert!(matches);
+                    assert_eq!(addr, ADDRESS);
+                }
+                Err(err) => {
+                    assert!(!matches);
+                    assert!(err.to_string().contains("не подтверждён"));
+                }
             }
         }
         peer_task.await.unwrap();
@@ -1007,45 +1011,92 @@ async fn nmdc_chat_only_and_nick_mcto_commands() {
         let url = format!("dchub://{}", hub.local_addr().unwrap());
         let fixture = tokio::spawn(async move {
             let mut socket = BufReader::new(hub.accept().await.unwrap().0);
-            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|")
+                .await
+                .unwrap();
             read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
-            socket.get_mut().write_all(b"$Supports NickChange ClientNick MCTo|$Hello Tester|").await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"$Supports NickChange ClientNick MCTo|$Hello Tester|")
+                .await
+                .unwrap();
             let info_bytes = read_until(&mut socket, b'|', b"$MyINFO ").await;
             let info = String::from_utf8_lossy(&info_bytes).into_owned();
-            assert!(info.contains(",S:0>$ $100\x01$$0$|"), "unexpected MyINFO: {info}");
-            socket.get_mut().write_all(b"$MyINFO $ALL Bob <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$123$|").await.unwrap();
+            assert!(
+                info.contains(",S:0>$ $100\x01$$0$|"),
+                "unexpected MyINFO: {info}"
+            );
+            socket
+                .get_mut()
+                .write_all(b"$MyINFO $ALL Bob <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$123$|")
+                .await
+                .unwrap();
 
             let nick_cmd = read_until(&mut socket, b'|', b"$NickChange ").await;
             assert_eq!(nick_cmd, b"$NickChange Tester NewNick|");
-            socket.get_mut().write_all(b"$ClientNick NewNick|").await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"$ClientNick NewNick|")
+                .await
+                .unwrap();
             let updated_bytes = read_until(&mut socket, b'|', b"$MyINFO $ALL NewNick ").await;
             let updated_info = String::from_utf8_lossy(&updated_bytes).into_owned();
             assert!(updated_info.contains(",S:0>$"));
 
             let mcto = read_until(&mut socket, b'|', b"$MCTo: ").await;
             assert_eq!(mcto, b"$MCTo: Bob $NewNick hello &#124; world|");
-            socket.get_mut().write_all(b"$MCTo: NewNick $Bob hi &#124; there|").await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"$MCTo: NewNick $Bob hi &#124; there|")
+                .await
+                .unwrap();
             std::future::pending::<()>().await;
         });
 
         handle.connect_hub(&url, Vec::new()).await.unwrap();
-        while !handle.snapshot().hubs.first().is_some_and(|h| h.connected && h.users.iter().any(|u| u.nick == "Bob")) {
+        while !handle
+            .snapshot()
+            .hubs
+            .first()
+            .is_some_and(|h| h.connected && h.users.iter().any(|u| u.nick == "Bob"))
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let fetch_err = handle.fetch_peer_filelist(&url, "Bob").await.unwrap_err().to_string();
-        assert!(fetch_err.contains("Только чат"), "unexpected err: {fetch_err}");
+        let fetch_err = handle
+            .fetch_peer_filelist(&url, "Bob")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fetch_err.contains("Только чат"),
+            "unexpected err: {fetch_err}"
+        );
 
-        handle.send_hub_message(&url, "/nick NewNick").await.unwrap();
+        handle
+            .send_hub_message(&url, "/nick NewNick")
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        handle.send_hub_message(&url, "/mcto Bob hello | world").await.unwrap();
+        handle
+            .send_hub_message(&url, "/mcto Bob hello | world")
+            .await
+            .unwrap();
 
-        while !handle.snapshot().hubs.first().is_some_and(|h| h.messages.iter().any(|m| m.from == "Bob" && m.text == "hi | there")) {
+        while !handle.snapshot().hubs.first().is_some_and(|h| {
+            h.messages
+                .iter()
+                .any(|m| m.from == "Bob" && m.text == "hi | there")
+        }) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
         handle.shutdown().await;
         fixture.abort();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1209,26 +1260,58 @@ async fn nmdc_batch_user_ip_populates_ip_and_country() {
 
         let fixture = tokio::spawn(async move {
             let mut socket = BufReader::new(hub.accept().await.unwrap().0);
-            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|")
+                .await
+                .unwrap();
             read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
-            socket.get_mut().write_all(b"$Supports UserIP2|$Hello Tester|").await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"$Supports UserIP2|$Hello Tester|")
+                .await
+                .unwrap();
             read_until(&mut socket, b'|', b"$MyINFO ").await;
-            socket.get_mut().write_all(b"$MyINFO $ALL Alice <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$42$|").await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"$MyINFO $ALL Alice <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$42$|")
+                .await
+                .unwrap();
 
             let req_bytes = read_until(&mut socket, b'|', b"$UserIP ").await;
             let req = String::from_utf8_lossy(&req_bytes).into_owned();
-            assert!(req.contains("Alice$$"), "expected batch $UserIP for Alice, got {req}");
-            socket.get_mut().write_all(b"$UserIP Alice 8.8.8.8$$|").await.unwrap();
+            assert!(
+                req.contains("Alice$$"),
+                "expected batch $UserIP for Alice, got {req}"
+            );
+            socket
+                .get_mut()
+                .write_all(b"$UserIP Alice 8.8.8.8$$|")
+                .await
+                .unwrap();
             std::future::pending::<()>().await;
         });
 
         handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle
+            .snapshot()
+            .hubs
+            .first()
+            .is_some_and(|h| h.users.iter().any(|u| u.nick == "Alice"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.request_hub_user_ips(&url).await;
         while !handle.snapshot().hubs.first().is_some_and(|h| {
-            h.users.iter().any(|u| u.nick == "Alice" && u.ip == "8.8.8.8")
+            h.users
+                .iter()
+                .any(|u| u.nick == "Alice" && u.ip == "8.8.8.8")
         }) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         handle.shutdown().await;
         fixture.abort();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }

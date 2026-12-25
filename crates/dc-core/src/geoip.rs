@@ -145,18 +145,6 @@ pub fn iso_to_flag(iso: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flag_emoji_conversion() {
-        assert_eq!(iso_to_flag("RU"), "🇷🇺");
-        assert_eq!(iso_to_flag("us"), "🇺🇸");
-        assert_eq!(iso_to_flag("???"), "");
-    }
-}
-
 pub fn normalize_country(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -281,4 +269,16 @@ pub fn normalize_country(raw: &str) -> (String, String) {
         other => other,
     };
     (code.to_string(), ru.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_emoji_conversion() {
+        assert_eq!(iso_to_flag("RU"), "🇷🇺");
+        assert_eq!(iso_to_flag("us"), "🇺🇸");
+        assert_eq!(iso_to_flag("???"), "");
+    }
 }

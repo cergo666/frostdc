@@ -65,7 +65,9 @@ pub async fn map_upnp_ports(
             Ok(()) => res.mapped_ports.push((label.to_string(), port)),
             Err(first_err) => match gw.add_port(proto, port, local_addr, 0, &desc).await {
                 Ok(()) => res.mapped_ports.push((label.to_string(), port)),
-                Err(e) => res.errors.push(format!("{label}:{port}: {first_err} / {e}")),
+                Err(e) => res
+                    .errors
+                    .push(format!("{label}:{port}: {first_err} / {e}")),
             },
         }
     }
@@ -216,8 +218,15 @@ mod tests {
     #[ignore = "queries the local LAN UPnP IGD router"]
     async fn upnp_router_mapping_roundtrip() {
         let res = map_upnp_ports(43211, 43212, 43213, 0).await;
-        println!("UPnP result: external_ip={:?}, mapped={:?}, errors={:?}", res.external_ip, res.mapped_ports, res.errors);
+        println!(
+            "UPnP result: external_ip={:?}, mapped={:?}, errors={:?}",
+            res.external_ip, res.mapped_ports, res.errors
+        );
         unmap_upnp_ports(43211, 43212, 43213, 0).await;
-        assert!(!res.mapped_ports.is_empty(), "UPnP mapping failed: {:?}", res.errors);
+        assert!(
+            !res.mapped_ports.is_empty(),
+            "UPnP mapping failed: {:?}",
+            res.errors
+        );
     }
 }

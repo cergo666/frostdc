@@ -197,6 +197,9 @@ export component MainWindow inherits Window {
     in-out property <bool> adl-regex;
     in property <[string]> adl-rules;
     in property <[Entry]> search-tabs;
+    in-out property <bool> search-spy-mode: false;
+    in-out property <bool> search-spy-ignore-tth: true;
+    in-out property <bool> search-spy-paused: false;
     in-out property <bool> col-share: true;
     in-out property <bool> col-country: true;
     in-out property <bool> col-ip: true;
@@ -361,25 +364,33 @@ export component MainWindow inherits Window {
                         height: 34px; vertical-scrollbar-policy: always-off;
                         HorizontalLayout { spacing: 4px; alignment: start;
                             for tab in root.search-tabs: HorizontalLayout { spacing: 0px;
-                                Tool { label: tab.title; active: tab.selected; plain: true; clicked => { root.action("switch-search-tab", tab.key); } }
+                                Tool { label: tab.title; active: tab.selected && !root.search-spy-mode; plain: true; clicked => { root.search-spy-mode = false; root.action("switch-search-tab", tab.key); } }
                                 if root.search-tabs.length > 1: Tool { icon: @image-url("icons/x.svg"); plain: true; clicked => { root.action("close-search-tab", tab.key); } }
                             }
-                            Tool { icon: @image-url("icons/plus.svg"); label: "Новый поиск"; plain: true; clicked => { root.action("new-search-tab", ""); } }
+                            Tool { icon: @image-url("icons/plus.svg"); label: "Новый поиск"; plain: true; clicked => { root.search-spy-mode = false; root.action("new-search-tab", ""); } }
+                            Tool { icon: @image-url("icons/eye.svg"); label: "Шпион поиска"; active: root.search-spy-mode; plain: true; clicked => { root.search-spy-mode = !root.search-spy-mode; root.action("redraw", ""); } }
                         }
                     }
-                    HorizontalLayout { spacing: 8px;
+                    if !root.search-spy-mode: HorizontalLayout { spacing: 8px;
                         Field { value <=> root.query; hint: "Название файла или TTH"; icon: @image-url("icons/search.svg"); accepted => { root.action("search",self.value); } }
                         if root.history.length > 0: ComboBox { model: root.history; current-index: 0; width: 136px; selected(s) => { if s != "История" { root.query = s; } } }
                         ComboBox { model: root.targets; current-value <=> root.search-hub; width: 165px; }
                         Tool { label: "Найти"; icon: @image-url("icons/search.svg"); primary: true; clicked => { root.action("search",root.query); } }
                         Tool { label: "Очистить"; clicked => { root.action("clear",""); } }
                     }
-                    HorizontalLayout { spacing: 8px;
+                    if !root.search-spy-mode: HorizontalLayout { spacing: 8px;
                         ComboBox { width: 146px; model: ["Любой тип", "Аудио", "Видео", "Архивы", "Документы", "Изображения"]; current-index <=> root.file-type; }
                         Field { width: 92px; value <=> root.min-size; hint: "От, МиБ"; }
                         Field { width: 92px; value <=> root.max-size; hint: "До, МиБ"; }
                         CheckBox { text: "Свободный слот"; checked <=> root.free-only; }
                         Field { value <=> root.filter; hint: "Фильтр результатов"; }
+                        Hint { text: root.detail; width: 92px; }
+                    }
+                    if root.search-spy-mode: HorizontalLayout { spacing: 8px;
+                        CheckBox { text: "Скрывать TTH"; checked <=> root.search-spy-ignore-tth; toggled => { root.action("redraw", ""); } }
+                        Tool { label: root.search-spy-paused ? "Продолжить" : "Пауза"; clicked => { root.action("spy-toggle-pause", ""); } }
+                        Tool { label: "Очистить"; clicked => { root.action("spy-clear", ""); } }
+                        Field { value <=> root.filter; hint: "Фильтр запросов"; }
                         Hint { text: root.detail; width: 92px; }
                     }
                 }
@@ -406,7 +417,7 @@ export component MainWindow inherits Window {
                 Rectangle {
                     height: 32px; background: Ink.bg;
                     HorizontalLayout { padding-left: 16px; padding-right: 10px; spacing: 12px;
-                        for title[i] in [root.catalog ? "Хаб и адрес" : "Имя файла", root.catalog ? "Участники" : "Размер", root.catalog ? "Объём" : root.page == 3 ? "Источники" : root.page == 5 ? "Тип" : "Состояние", root.catalog ? "Страна" : root.page == 3 ? "Слоты" : root.page == 5 ? "" : root.transfers-page == 0 ? "Приоритет" : root.transfers-page == 3 ? "Пользователь" : "Скорость"]: Rectangle {
+                        for title[i] in [root.catalog ? "Хаб и адрес" : root.page == 3 && root.search-spy-mode ? "Поисковый запрос" : "Имя файла", root.catalog ? "Участники" : root.page == 3 && root.search-spy-mode ? "Тип" : "Размер", root.catalog ? "Объём" : root.page == 3 && root.search-spy-mode ? "Повторы" : root.page == 3 ? "Источники" : root.page == 5 ? "Тип" : "Состояние", root.catalog ? "Страна" : root.page == 3 && root.search-spy-mode ? "Время" : root.page == 3 ? "Слоты" : root.page == 5 ? "" : root.transfers-page == 0 ? "Приоритет" : root.transfers-page == 3 ? "Пользователь" : "Скорость"]: Rectangle {
                             horizontal-stretch: i == 0 ? 1 : 0;
                             min-width: i == 0 ? 100px : 104px;
                             max-width: i == 0 ? 9999px : 104px;
@@ -447,7 +458,7 @@ export component MainWindow inherits Window {
                                     if root.catalog && row.secure-address != "" && row.secure-address != row.key: Tool { label: "TLS"; plain: true; clicked => { root.action("connect",row.secure-address); } }
                                     if root.catalog: Tool { label: "Войти"; icon: @image-url("icons/plug-zap.svg"); plain: true; ink: Ink.blue; clicked => { root.row-action("open",i); } }
                                     if root.page == 3 || root.page == 5: Tool { label: row.mark; enabled: row.mark != ""; clicked => { root.row-action("open",i); } }
-                                    if root.page == 3 && row.mark != "": Tool { icon: @image-url("icons/folder-open.svg"); clicked => { root.row-action("save",i); } }
+                                    if root.page == 3 && !root.search-spy-mode && row.mark != "": Tool { icon: @image-url("icons/folder-open.svg"); clicked => { root.row-action("save",i); } }
                                     if root.page == 4 && root.transfers-page == 0: Tool { label: row.tone <= 0 ? "Пуск" : "Пауза"; clicked => { root.row-action("pause-queue",i); } }
                                     if root.page == 4 && root.transfers-page == 0: Tool { label: "Приоритет"; enabled: row.tone > 0; clicked => { root.row-action("priority",i); } }
                                     if root.page == 4 && root.transfers-page == 0: Tool { icon: @image-url("icons/trash-2.svg"); clicked => { root.row-action("remove",i); } }

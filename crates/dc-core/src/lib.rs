@@ -27,7 +27,7 @@ pub use dc_storage::{
 };
 pub use engine::{
     ChatMessage, DcEngine, DcEngineHandle, EngineEvent, EngineSnapshot, HubSnapshot, OnlineUser,
-    TransferSnapshot,
+    SearchSpyEntry, TransferSnapshot,
 };
 pub use geoip::{CountryInfo, GeoIpService};
 pub use hublist::PublicHubEntry;

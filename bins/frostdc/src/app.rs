@@ -366,7 +366,8 @@ impl State {
                     .map(|u| u.normalized())
                     .unwrap_or_else(|_| hub.url.clone());
                 self.hub_images.insert(norm, hub.image_url.clone());
-                self.hub_images.insert(hub.url.clone(), hub.image_url.clone());
+                self.hub_images
+                    .insert(hub.url.clone(), hub.image_url.clone());
             }
         }
         if ui.get_show_hub_images() && !self.image_pending && self.attempted_images.len() < 512 {
@@ -830,6 +831,15 @@ impl State {
                     engine.search_on_hub(query, target.as_deref()).await;
                 });
             }
+            "spy-toggle-pause" => {
+                let next = !engine.search_spy_paused();
+                engine.set_search_spy_paused(next);
+                ui.set_search_spy_paused(next);
+            }
+            "spy-clear" => {
+                engine.clear_search_spy();
+                self.snapshot.search_spy.clear();
+            }
             "new-search-tab" => {
                 let id = self.next_search_tab_id;
                 self.next_search_tab_id += 1;
@@ -1127,7 +1137,8 @@ impl State {
                 )?;
             }
             "copy" => {
-                let text = if ui.get_page() < 2 {
+                let text = if ui.get_page() < 2 || (ui.get_page() == 3 && ui.get_search_spy_mode())
+                {
                     key.to_owned()
                 } else {
                     dc_proto::MagnetLink::new(
@@ -1140,6 +1151,11 @@ impl State {
                 self.copy(text)?;
                 ui.set_notice("Скопировано".into());
                 return Ok(());
+            }
+            "open" if ui.get_page() == 3 && ui.get_search_spy_mode() => {
+                ui.set_search_spy_mode(false);
+                ui.set_query(key.into());
+                return self.action(ui, "search", key);
             }
             "open" if ui.get_page() < 2 => return self.action(ui, "connect", key),
             "open" if ui.get_page() == 5 && row.selected => {

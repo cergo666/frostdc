@@ -205,7 +205,12 @@ fn check_layouts() {
                 slint::platform::update_timers_and_animations();
                 let pic = ui.window().take_snapshot().unwrap();
                 assert_eq!((pic.width(), pic.height()), (w, h));
-                assert!(pic.as_bytes().chunks_exact(4).any(|p| p[0] != p[2]));
+                assert!(pic
+                    .as_bytes()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[0] != p[2]));
                 if let Some(path) = &capture {
                     fs::write(
                         path.join(format!("{}-{w}-{i}.raw", dark as u8)),

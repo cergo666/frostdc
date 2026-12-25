@@ -210,9 +210,42 @@ fn results(
         let sb = b.second.parse::<usize>().unwrap_or(0);
         let ba = a.number.parse::<u64>().unwrap_or(0);
         let bb = b.number.parse::<u64>().unwrap_or(0);
-        sb.cmp(&sa).then_with(|| bb.cmp(&ba)).then_with(|| a.title.cmp(&b.title))
+        sb.cmp(&sa)
+            .then_with(|| bb.cmp(&ba))
+            .then_with(|| a.title.cmp(&b.title))
     });
     rows
+}
+
+fn search_spy_rows(ui: &MainWindow, items: &[dc_core::SearchSpyEntry], filter: &str) -> Vec<Entry> {
+    let ignore_tth = ui.get_search_spy_ignore_tth();
+    let mut rows: Vec<(i64, Entry)> = items
+        .iter()
+        .filter(|e| !(ignore_tth && e.is_tth))
+        .filter(|e| {
+            filter.is_empty()
+                || e.query.to_lowercase().contains(filter)
+                || e.hub_url.to_lowercase().contains(filter)
+        })
+        .map(|e| {
+            (
+                e.last_seen_ts,
+                Entry {
+                    title: e.query.clone().into(),
+                    detail: e.hub_url.clone().into(),
+                    first: if e.is_tth { "TTH" } else { "Текст" }.into(),
+                    second: e.count.to_string().into(),
+                    third: e.last_seen.clone().into(),
+                    key: e.query.clone().into(),
+                    mark: "Найти".into(),
+                    number: e.last_seen_ts.to_string().into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    rows.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn transfers(ui: &MainWindow, s: &EngineSnapshot, engine: &DcEngineHandle) -> Vec<Entry> {
@@ -362,7 +395,8 @@ fn files(
             rows: &mut Vec<Entry>,
         ) {
             for f in &node.files {
-                let is_new = own_tths.is_none_or(|owned| f.tth.is_empty() || !owned.contains(&f.tth));
+                let is_new =
+                    own_tths.is_none_or(|owned| f.tth.is_empty() || !owned.contains(&f.tth));
                 if is_new && rule.matches(f) && rows.len() < 500 {
                     rows.push(Entry {
                         title: f.name.clone().into(),
@@ -547,7 +581,11 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 s.external_ip.as_str()
             };
             ui.set_port_summary(
-                format!("Режим: {mode_label} · IPv4: {ip4_label} · {}", s.upnp_status).into(),
+                format!(
+                    "Режим: {mode_label} · IPv4: {ip4_label} · {}",
+                    s.upnp_status
+                )
+                .into(),
             );
         }
         let diag_filter = ui.get_diagnostics_filter().trim().to_lowercase();
@@ -811,6 +849,10 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
     if !ui.get_search_tabs().iter().eq(tab_entries.iter().cloned()) {
         ui.set_search_tabs(model(tab_entries));
     }
+    let spy_paused = state.engine.search_spy_paused();
+    if ui.get_search_spy_paused() != spy_paused {
+        ui.set_search_spy_paused(spy_paused);
+    }
 
     let adl_tree = if page == 5 {
         state.current_dir_with_adl(ui)
@@ -829,8 +871,10 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
             .collect::<HashSet<_>>()
     });
 
+    let spy_mode = page == 3 && ui.get_search_spy_mode();
     let mut rows = match page {
         0 | 1 => catalog(ui, state, &filter),
+        3 if spy_mode => search_spy_rows(ui, &s.search_spy, &filter),
         3 => results(ui, state.active_search_results(), &filter),
         4 => transfers(ui, s, &state.engine),
         5 => files(
@@ -860,10 +904,12 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
             let order = match sort % 4 {
                 0 => a.title.cmp(&b.title),
                 1 if page < 2 => numeric(&a.first).cmp(&numeric(&b.first)),
+                1 if spy_mode => a.first.cmp(&b.first),
                 1 => numeric(&a.number).cmp(&numeric(&b.number)),
                 2 if page < 2 => numeric(&a.number).cmp(&numeric(&b.number)),
                 2 if page == 3 => numeric(&a.second).cmp(&numeric(&b.second)),
                 2 => a.second.cmp(&b.second),
+                _ if spy_mode => numeric(&a.number).cmp(&numeric(&b.number)),
                 _ => a.third.cmp(&b.third),
             };
             if sort < 4 {
@@ -882,6 +928,7 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
                 0 if ui.get_busy() => "Загрузка хабов",
                 0 => "Каталог пуст",
                 1 => "Нет избранных хабов",
+                3 if spy_mode => "Входящих поисковых запросов пока нет",
                 3 if state.searched => "Пока нет ответов",
                 3 => "Введите поисковый запрос",
                 4 => "Нет передач в этом разделе",

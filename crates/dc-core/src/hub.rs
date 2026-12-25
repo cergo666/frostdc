@@ -30,11 +30,21 @@ use tracing::{info, warn};
 pub enum HubCommand {
     Say(String),
     ChangeNick(String),
-    SetAway { away: bool, message: String },
+    SetAway {
+        away: bool,
+        message: String,
+    },
     Kick(String),
-    Redirect { nick: String, address: String, reason: String },
+    Redirect {
+        nick: String,
+        address: String,
+        reason: String,
+    },
     RequestUserIps,
-    MainChatTo { target: String, message: String },
+    MainChatTo {
+        target: String,
+        message: String,
+    },
     PrivateMessage {
         target: String,
         message: String,
@@ -662,8 +672,11 @@ fn start_ccpm(
 }
 
 fn valid_nmdc_command_nick(nick: &str) -> bool {
-    !nick.is_empty() && nick.len() <= 160
-        && !nick.chars().any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '$' | '|' | '<' | '>'))
+    !nick.is_empty()
+        && nick.len() <= 160
+        && !nick
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '$' | '|' | '<' | '>'))
 }
 
 fn valid_ccpm_peer(cfg: &HubConfig, users: &HashMap<String, OnlineUser>, nick: &str) -> bool {
@@ -717,6 +730,7 @@ async fn send_nmdc_private<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_nmdc_session<S>(
     mut stream: S,
     local_addr: Option<SocketAddr>,
@@ -788,7 +802,7 @@ where
     let mut failover_supported = false;
     let mut user_ip2_supported = false;
     let mut requested_ips = std::collections::HashSet::<String>::new();
-    let mut next_ip_batch = Instant::now();
+    let mut pending_ip_batch = false;
     let mut port_test_supported = false;
     let mut last_port_test: Option<Instant> = None;
     let mut proved_v6 = None;
@@ -867,7 +881,8 @@ where
                         published_avatar = current;
                     }
                 }
-                if authenticated && user_ip2_supported && Instant::now() >= next_ip_batch {
+                if authenticated && user_ip2_supported && pending_ip_batch {
+                    pending_ip_batch = false;
                     let batch: Vec<String> = users
                         .values()
                         .filter(|u| u.ip.is_empty() && !requested_ips.contains(&u.nick))
@@ -882,7 +897,6 @@ where
                         report_hub_command(events, &cfg.url, true, "$UserIP");
                         if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
                     }
-                    next_ip_batch = Instant::now() + Duration::from_secs(2);
                 }
 
                 if round.as_ref().is_some_and(|round| round.start_at <= Instant::now()) {
@@ -1064,7 +1078,7 @@ where
                     }
                     HubCommand::RequestUserIps => {
                         requested_ips.clear();
-                        next_ip_batch = Instant::now();
+                        pending_ip_batch = true;
                     }
                     HubCommand::Kick(nick) => {
                         let nick = nick.trim();
@@ -1911,7 +1925,7 @@ where
                                                 match tag.as_bytes().first() {
                                                     Some(b'c') => user.client = dc_proto::unescape_nmdc(&tag[1..]),
                                                     Some(b's') => user.slots = tag[1..].parse().unwrap_or(user.slots),
-                                                    Some(b'm') => user.tcp_active = match tag[1..].as_bytes().get(usize::from(ip64 && hub_is_v6)) {
+                                                    Some(b'm') => user.tcp_active = match tag.as_bytes()[1..].get(usize::from(ip64 && hub_is_v6)) {
                                                         Some(b'A') => Some(true), Some(b'P' | b'5') => Some(false), _ => None,
                                                     },
                                                     _ => {}
@@ -2040,6 +2054,18 @@ where
                             changed = true;
                         }
                         NmdcCommand::Search { source, params } => {
+                            if !source
+                                .strip_prefix("Hub:")
+                                .is_some_and(|nick| nick == cfg.nick)
+                            {
+                                if let Some((query, is_tth)) = parse_nmdc_spy_query(&params) {
+                                    let _ = events.send(EngineEvent::IncomingSearch {
+                                        hub_url: cfg.url.clone(),
+                                        query,
+                                        is_tth,
+                                    });
+                                }
+                            }
                             let matches = match_nmdc_search(storage, indexer, &params);
                             for rec in matches {
                                 let name = std::path::Path::new(&rec.path)
@@ -2164,7 +2190,7 @@ where
                             let rx_res = cfg.transfers.expect_adc_ccpm(&token, &peer.cid, &peer.nick, &cfg.url, events.clone());
                             let mut ctm = AdcMessage::new(AdcType::Direct, AdcCommand::Ctm).with_from(from).with_to(to);
                             ctm.add_param("CCP/0.1");
-                            ctm.add_param(&ep.port().to_string());
+                            ctm.add_param(ep.port().to_string());
                             ctm.add_param(&token);
                             report_hub_command(events, &cfg.url, true, "DCTM");
                             if stream.write_all(ctm.to_wire().as_bytes()).await.is_err() {
@@ -2243,7 +2269,7 @@ where
                             let rx_res = cfg.transfers.expect_adc(&token, &peer.cid, &peer.nick, queue_item);
                             let mut ctm = AdcMessage::new(AdcType::Direct, AdcCommand::Ctm).with_from(from).with_to(to);
                             ctm.add_param(proto);
-                            ctm.add_param(&ep.port().to_string());
+                            ctm.add_param(ep.port().to_string());
                             ctm.add_param(&token);
                             report_hub_command(events, &cfg.url, true, "DCTM");
                             if stream.write_all(ctm.to_wire().as_bytes()).await.is_err() {
@@ -2268,7 +2294,7 @@ where
                                     if let Ok(local) = sock.local_addr() {
                                         let mut rnt = AdcMessage::new(AdcType::Direct, AdcCommand::Rnt).with_from(from).with_to(to);
                                         rnt.add_param(if keyprint.is_some() { "ADCS/0.10" } else { "ADC/1.0" });
-                                        rnt.add_param(&local.port().to_string());
+                                        rnt.add_param(local.port().to_string());
                                         rnt.add_param(&token);
                                         report_hub_command(events, &cfg.url, true, "DRNT");
                                         if stream.write_all(rnt.to_wire().as_bytes()).await.is_err() { return false; }
@@ -2615,7 +2641,7 @@ where
                                 snd.add_param("blom");
                                 snd.add_param("/");
                                 snd.add_param("0");
-                                snd.add_param(&bytes.to_string());
+                                snd.add_param(bytes.to_string());
                                 report_hub_command(events, &cfg.url, true, "HSND");
                                 if stream.write_all(snd.to_wire().as_bytes()).await.is_err()
                                     || stream.write_all(bloom.as_bytes()).await.is_err()
@@ -2684,7 +2710,7 @@ where
                                                 .with_from(my_sid_val)
                                                 .with_to(from_sid);
                                             nat.add_param(protocol);
-                                            nat.add_param(&local.port().to_string());
+                                            nat.add_param(local.port().to_string());
                                             nat.add_param(token);
                                             report_hub_command(events, &cfg.url, true, "DNAT");
                                             if stream.write_all(nat.to_wire().as_bytes()).await.is_err() {
@@ -2742,7 +2768,7 @@ where
                                         .with_from(my_sid_val)
                                         .with_to(from_sid);
                                     ctm.add_param(protocol);
-                                    ctm.add_param(&ep.port().to_string());
+                                    ctm.add_param(ep.port().to_string());
                                     ctm.add_param(token);
                                     report_hub_command(events, &cfg.url, true, "DCTM");
                                     if stream.write_all(ctm.to_wire().as_bytes()).await.is_err() {
@@ -3037,6 +3063,13 @@ where
                             if requester_sid == my_sid_val {
                                 continue;
                             }
+                            if let Some((query, is_tth)) = parse_adc_spy_query(&msg) {
+                                let _ = events.send(EngineEvent::IncomingSearch {
+                                    hub_url: cfg.url.clone(),
+                                    query,
+                                    is_tth,
+                                });
+                            }
                             let matches = match_adc_search(storage, &msg);
                             let token = msg.get_named("TO").unwrap_or_default();
                             let requester = users.get(requester_sid);
@@ -3272,7 +3305,9 @@ async fn connect_socks5(
             let user = proxy.user.as_bytes();
             let pass = proxy.pass.as_bytes();
             if user.len() > 255 || pass.len() > 255 {
-                return Err(std::io::Error::other("Слишком длинные логин или пароль SOCKS5"));
+                return Err(std::io::Error::other(
+                    "Слишком длинные логин или пароль SOCKS5",
+                ));
             }
             let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
             auth.push(0x01);
@@ -3287,11 +3322,17 @@ async fn connect_socks5(
                 return Err(std::io::Error::other("SOCKS5 отклонил логин или пароль"));
             }
         }
-        _ => return Err(std::io::Error::other("SOCKS5 не поддерживает выбранную аутентификацию")),
+        _ => {
+            return Err(std::io::Error::other(
+                "SOCKS5 не поддерживает выбранную аутентификацию",
+            ))
+        }
     }
     let host_bytes = target_host.as_bytes();
     if host_bytes.len() > 255 {
-        return Err(std::io::Error::other("Слишком длинное имя хоста для SOCKS5"));
+        return Err(std::io::Error::other(
+            "Слишком длинное имя хоста для SOCKS5",
+        ));
     }
     let mut req = Vec::with_capacity(7 + host_bytes.len());
     req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
@@ -3301,7 +3342,10 @@ async fn connect_socks5(
     let mut hdr = [0u8; 4];
     stream.read_exact(&mut hdr).await?;
     if hdr[0] != 0x05 || hdr[1] != 0x00 {
-        return Err(std::io::Error::other(format!("SOCKS5 ошибка подключения: {}", hdr[1])));
+        return Err(std::io::Error::other(format!(
+            "SOCKS5 ошибка подключения: {}",
+            hdr[1]
+        )));
     }
     match hdr[3] {
         0x01 => {
@@ -3320,6 +3364,40 @@ async fn connect_socks5(
         _ => return Err(std::io::Error::other("Неизвестный тип адреса SOCKS5")),
     }
     Ok(stream)
+}
+
+fn parse_nmdc_spy_query(params: &str) -> Option<(String, bool)> {
+    let mut parts = params.splitn(5, '?');
+    let _size_restricted = parts.next()?;
+    let _is_max = parts.next()?;
+    let _size = parts.next()?;
+    let data_type = parts.next()?;
+    let pattern = parts.next()?;
+    if data_type == "9" || pattern.starts_with("TTH:") {
+        let cleaned = pattern.trim();
+        return (!cleaned.is_empty()).then(|| (cleaned.to_owned(), true));
+    }
+    let cleaned = dc_proto::unescape_nmdc(&pattern.replace('$', " "));
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| (trimmed.to_owned(), false))
+}
+
+fn parse_adc_spy_query(msg: &AdcMessage) -> Option<(String, bool)> {
+    if let Some(tr) = msg.get_named("TR").filter(|v| !v.is_empty()) {
+        return Some((format!("TTH:{tr}"), true));
+    }
+    let terms: Vec<&str> = msg
+        .params
+        .iter()
+        .filter_map(|p| p.strip_prefix("AN"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some((terms.join(" "), false))
+    }
 }
 
 #[cfg(test)]
@@ -3393,5 +3471,33 @@ mod charset_tests {
         };
         let _stream = connect_socks5(&cfg, "example.org", 411).await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_spy_queries() {
+        assert_eq!(
+            parse_nmdc_spy_query("F?T?0?1?ubuntu$24.04$iso"),
+            Some(("ubuntu 24.04 iso".into(), false))
+        );
+        assert_eq!(
+            parse_nmdc_spy_query("F?T?0?9?TTH:ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789ABCDEFG"),
+            Some(("TTH:ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789ABCDEFG".into(), true))
+        );
+        assert_eq!(parse_nmdc_spy_query("F?T?0?1?   "), None);
+
+        let mut adc_text = AdcMessage::new(AdcType::Broadcast, AdcCommand::Sch);
+        adc_text.add_named("AN", "rust");
+        adc_text.add_named("AN", "book");
+        assert_eq!(
+            parse_adc_spy_query(&adc_text),
+            Some(("rust book".into(), false))
+        );
+
+        let mut adc_tth = AdcMessage::new(AdcType::Broadcast, AdcCommand::Sch);
+        adc_tth.add_named("TR", "ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789ABCDEFG");
+        assert_eq!(
+            parse_adc_spy_query(&adc_tth),
+            Some(("TTH:ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789ABCDEFG".into(), true))
+        );
     }
 }

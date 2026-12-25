@@ -18,7 +18,7 @@ impl TrayHandle {
         #[cfg(target_os = "windows")]
         {
             let hwnd = win32::spawn(tx);
-            return Self { rx, hwnd };
+            Self { rx, hwnd }
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -169,7 +169,12 @@ mod win32 {
         fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
         fn LoadIconW(h_instance: isize, lp_icon_name: *const u16) -> isize;
         fn CreatePopupMenu() -> isize;
-        fn AppendMenuW(h_menu: isize, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+        fn AppendMenuW(
+            h_menu: isize,
+            u_flags: u32,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> i32;
         fn TrackPopupMenu(
             h_menu: isize,
             u_flags: u32,
@@ -219,7 +224,12 @@ mod win32 {
         }
     }
 
-    unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+    unsafe extern "system" fn wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const mpsc::Sender<TrayCommand>;
         match msg {
             WM_TRAY if !ptr.is_null() => {
@@ -331,7 +341,7 @@ mod win32 {
             }
             let boxed = Box::into_raw(Box::new(tx)) as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed);
-            let mut h_icon = LoadIconW(h_instance, 1 as *const u16);
+            let mut h_icon = LoadIconW(h_instance, std::ptr::dangling::<u16>());
             if h_icon == 0 {
                 h_icon = LoadIconW(0, IDI_APPLICATION);
             }

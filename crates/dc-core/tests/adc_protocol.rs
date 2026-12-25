@@ -96,8 +96,7 @@ async fn adc_gpa_auth_zlif_stream_chat_and_nick_change() {
                 "BINF BBBB IDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB NIPeerBot CT1\n",
                 "BMSG BBBB waves ME1\n",
             );
-            let mut enc =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
             enc.write_all(zlif_payload.as_bytes()).unwrap();
             let compressed = enc.finish().unwrap();
 
@@ -114,7 +113,9 @@ async fn adc_gpa_auth_zlif_stream_chat_and_nick_change() {
             assert_eq!(nick_binf, "BINF AAAA NINewAdcNick");
 
             // Send fatal error ISTA 243 -> client should disconnect cleanly
-            wr.write_all(b"ISTA 243 Invalid\\spassword\n").await.unwrap();
+            wr.write_all(b"ISTA 243 Invalid\\spassword\n")
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
 
@@ -128,22 +129,22 @@ async fn adc_gpa_auth_zlif_stream_chat_and_nick_change() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        handle.send_hub_message(&url, "/nick NewAdcNick").await.unwrap();
+        handle
+            .send_hub_message(&url, "/nick NewAdcNick")
+            .await
+            .unwrap();
 
         while !handle.snapshot().hubs.first().is_some_and(|h| {
             h.name == "ZlifHub"
                 && h.messages.iter().any(|m| m.text == "/me waves")
-                && h.messages.iter().any(|m| m.from == "Hub" && m.text == "System Notice")
+                && h.messages
+                    .iter()
+                    .any(|m| m.from == "Hub" && m.text == "System Notice")
         }) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        while handle
-            .snapshot()
-            .hubs
-            .first()
-            .is_some_and(|h| h.connected)
-        {
+        while handle.snapshot().hubs.first().is_some_and(|h| h.connected) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
@@ -199,7 +200,10 @@ async fn adc_redirect_preserves_password_isolation() {
                 .unwrap();
             // Client must NOT send HPAS with hub1's password; it should disconnect.
             let next = lines.next_line().await.unwrap();
-            assert!(next.is_none(), "client leaked HPAS to redirect hub: {next:?}");
+            assert!(
+                next.is_none(),
+                "client leaked HPAS to redirect hub: {next:?}"
+            );
         });
 
         handle.connect_hub(&url1, Vec::new()).await.unwrap();
@@ -303,9 +307,7 @@ async fn adc_active_sudp_search_and_passive_fsch() {
         let url = format!("adc://{}", hub.local_addr().unwrap());
         let peer_cid = Pid::generate().to_cid().to_base32();
         let peer_cid_res = peer_cid.clone();
-        let file_tth = hash_bytes_parallel(b"sudp payload")
-            .root
-            .to_base32();
+        let file_tth = hash_bytes_parallel(b"sudp payload").root.to_base32();
         let file_tth_res = file_tth.clone();
 
         let fixture = tokio::spawn(async move {
@@ -326,7 +328,10 @@ async fn adc_active_sudp_search_and_passive_fsch() {
             assert_eq!(sch.command, AdcCommand::Sch);
             let token = sch.get_named("TO").unwrap();
             let key_b32 = sch.get_named("KY").unwrap();
-            let key: [u8; 16] = dc_proto::decode_base32(key_b32).unwrap().try_into().unwrap();
+            let key: [u8; 16] = dc_proto::decode_base32(key_b32)
+                .unwrap()
+                .try_into()
+                .unwrap();
 
             let mut ures = AdcMessage::new(AdcType::Udp, AdcCommand::Res);
             ures.add_param(&peer_cid_res);
@@ -345,12 +350,7 @@ async fn adc_active_sudp_search_and_passive_fsch() {
         });
 
         handle.connect_hub(&url, Vec::new()).await.unwrap();
-        while !handle
-            .snapshot()
-            .hubs
-            .first()
-            .is_some_and(|h| h.connected)
-        {
+        while !handle.snapshot().hubs.first().is_some_and(|h| h.connected) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         handle
@@ -447,8 +447,11 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
             assert_eq!(dctm_gfi.command, AdcCommand::Ctm);
             let our_port: u16 = dctm_gfi.params[1].parse().unwrap();
 
-            let mut gfi_stream =
-                BufReader::new(tokio::net::TcpStream::connect(("127.0.0.1", our_port)).await.unwrap());
+            let mut gfi_stream = BufReader::new(
+                tokio::net::TcpStream::connect(("127.0.0.1", our_port))
+                    .await
+                    .unwrap(),
+            );
             gfi_stream
                 .get_mut()
                 .write_all(b"CSUP ADBAS0 ADBASE ADTIGR\n")
@@ -466,7 +469,10 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
                 .unwrap();
             resp.clear();
             gfi_stream.read_line(&mut resp).await.unwrap();
-            assert_eq!(resp.trim_end(), format!("CSND file TTH/{shared_tth_hub} 0 15"));
+            assert_eq!(
+                resp.trim_end(),
+                format!("CSND file TTH/{shared_tth_hub} 0 15")
+            );
             gfi_stream
                 .get_mut()
                 .write_all(b"CGFI file TTH/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 0 -1\n")
@@ -482,8 +488,11 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
             assert_eq!(dctm_list.command, AdcCommand::Ctm);
             let port_list: u16 = dctm_list.params[1].parse().unwrap();
             let tok_list = &dctm_list.params[2];
-            let mut s_list =
-                BufReader::new(tokio::net::TcpStream::connect(("127.0.0.1", port_list)).await.unwrap());
+            let mut s_list = BufReader::new(
+                tokio::net::TcpStream::connect(("127.0.0.1", port_list))
+                    .await
+                    .unwrap(),
+            );
             s_list
                 .get_mut()
                 .write_all(b"CSUP ADBAS0 ADBASE ADTIGR\n")
@@ -503,7 +512,9 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
             assert_eq!(l.trim_end(), "CGET file files.xml.bz2 0 -1");
             s_list
                 .get_mut()
-                .write_all(format!("CSND file files.xml.bz2 0 {}\n", peer_list_bytes.len()).as_bytes())
+                .write_all(
+                    format!("CSND file files.xml.bz2 0 {}\n", peer_list_bytes.len()).as_bytes(),
+                )
                 .await
                 .unwrap();
             s_list.get_mut().write_all(&peer_list_bytes).await.unwrap();
@@ -511,10 +522,8 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
 
             // 3. Emit DRES search result so client records source and downloads queued file
             wr.write_all(
-                format!(
-                    "DRES BBBB AAAA FNqueued.bin SI{dl_size} SL2 TR{dl_tth_hub} TOqtok\n"
-                )
-                .as_bytes(),
+                format!("DRES BBBB AAAA FNqueued.bin SI{dl_size} SL2 TR{dl_tth_hub} TOqtok\n")
+                    .as_bytes(),
             )
             .await
             .unwrap();
@@ -523,8 +532,11 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
             assert_eq!(dctm_dl.command, AdcCommand::Ctm);
             let port_dl: u16 = dctm_dl.params[1].parse().unwrap();
             let tok_dl = &dctm_dl.params[2];
-            let mut s_dl =
-                BufReader::new(tokio::net::TcpStream::connect(("127.0.0.1", port_dl)).await.unwrap());
+            let mut s_dl = BufReader::new(
+                tokio::net::TcpStream::connect(("127.0.0.1", port_dl))
+                    .await
+                    .unwrap(),
+            );
             s_dl.get_mut()
                 .write_all(b"CSUP ADBAS0 ADBASE ADTIGR\n")
                 .await
@@ -551,7 +563,10 @@ async fn adc_active_dctm_filelist_gfi_and_queued_download() {
             // Serve file
             l.clear();
             s_dl.read_line(&mut l).await.unwrap();
-            assert_eq!(l.trim_end(), format!("CGET file TTH/{dl_tth_hub} 0 {dl_size}"));
+            assert_eq!(
+                l.trim_end(),
+                format!("CGET file TTH/{dl_tth_hub} 0 {dl_size}")
+            );
             s_dl.get_mut()
                 .write_all(format!("CSND file TTH/{dl_tth_hub} 0 {dl_size}\n").as_bytes())
                 .await
@@ -629,7 +644,9 @@ async fn adc_away_status_and_pfsr_source_recording() {
             let aw_binf = lines.next_line().await.unwrap().unwrap();
             assert_eq!(aw_binf, "BINF AAAA AW1");
 
-            wr.write_all(b"DMSG BBBB AAAA hello PMBBBB\n").await.unwrap();
+            wr.write_all(b"DMSG BBBB AAAA hello PMBBBB\n")
+                .await
+                .unwrap();
             let auto_reply = lines.next_line().await.unwrap().unwrap();
             assert!(auto_reply.starts_with("DMSG AAAA BBBB Busy\\sright\\snow"));
 
@@ -648,7 +665,10 @@ async fn adc_away_status_and_pfsr_source_recording() {
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        handle.set_away(true, "Busy right now".into()).await.unwrap();
+        handle
+            .set_away(true, "Busy right now".into())
+            .await
+            .unwrap();
 
         while !handle
             .snapshot()

@@ -65,7 +65,11 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
         IncomingMode::Direct => "Прямой",
         IncomingMode::Passive => "Пассивный",
     };
-    let ip4_label = if c.external_ip.is_empty() { "авто" } else { c.external_ip.as_str() };
+    let ip4_label = if c.external_ip.is_empty() {
+        "авто"
+    } else {
+        c.external_ip.as_str()
+    };
     ui.set_port_summary(
         format!(
             "Режим: {mode_label} · IPv4: {ip4_label} · TCP: {} · TLS: {} · UDP: {}",

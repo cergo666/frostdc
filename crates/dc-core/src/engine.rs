@@ -1,7 +1,6 @@
 //! Top-level async `DcEngine` coordinating hubs, DHT, GeoIP, Hublists, Storage, Indexer, and Transfers.
 
 use crate::connectivity::discover_external_ip;
-use std::time::Duration;
 use crate::dht::{spawn_dht, DhtHandle};
 use crate::geoip::GeoIpService;
 use crate::hub::{spawn_hub, HubCommand, HubConfig};
@@ -24,6 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
@@ -121,6 +121,16 @@ fn push_hub_diagnostic(hub: &mut HubSnapshot, message: &str) {
     ));
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchSpyEntry {
+    pub query: String,
+    pub is_tth: bool,
+    pub hub_url: String,
+    pub count: u64,
+    pub last_seen: String,
+    pub last_seen_ts: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub nick: String,
@@ -132,6 +142,8 @@ pub struct EngineSnapshot {
     pub hubs: Vec<HubSnapshot>,
     pub public_hubs: Vec<PublicHubEntry>,
     pub search_results: Vec<SearchResultItem>,
+    #[serde(default)]
+    pub search_spy: Vec<SearchSpyEntry>,
     pub queue: Vec<QueueItemRecord>,
     pub transfers: Vec<TransferSnapshot>,
     pub share_files: u64,
@@ -182,6 +194,11 @@ pub enum EngineEvent {
         commands: Vec<HubUserCommand>,
     },
     SearchResult(SearchResultItem),
+    IncomingSearch {
+        hub_url: String,
+        query: String,
+        is_tth: bool,
+    },
     Log(String),
     HubDiagnostic {
         hub_url: String,
@@ -272,6 +289,8 @@ struct EngineState {
     hub_txs: HashMap<String, mpsc::Sender<HubCommand>>,
     public_hubs: Vec<PublicHubEntry>,
     search_results: Vec<SearchResultItem>,
+    search_spy: Vec<SearchSpyEntry>,
+    search_spy_paused: bool,
     filelists: HashMap<String, DirectoryNode>,
     filelist_sources: HashMap<String, (String, String)>,
     external_ip: String,
@@ -409,6 +428,8 @@ impl DcEngine {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default(),
             search_results: Vec::new(),
+            search_spy: Vec::new(),
+            search_spy_paused: false,
             filelists: HashMap::new(),
             filelist_sources: HashMap::new(),
             upnp_status: String::new(),
@@ -538,6 +559,25 @@ impl DcEngine {
                             st.search_results.push(item);
                         }
                     }
+                    Ok(EngineEvent::IncomingSearch {
+                        hub_url,
+                        query,
+                        is_tth,
+                    }) => {
+                        let mut st = st_agg.write();
+                        if !st.search_spy_paused {
+                            let now_str = chrono::Local::now().format("%H:%M:%S").to_string();
+                            let now_ts = chrono::Utc::now().timestamp();
+                            record_search_spy(
+                                &mut st.search_spy,
+                                hub_url,
+                                query,
+                                is_tth,
+                                now_str,
+                                now_ts,
+                            );
+                        }
+                    }
                     Ok(EngineEvent::FdcxHubWallet { hub_url, wallet }) => {
                         if let Some(hub) = st_agg.write().hubs.get_mut(&hub_url) {
                             hub.fdcx = wallet;
@@ -605,7 +645,9 @@ impl DcEngine {
                     let dht_p = if cfg.enable_dht { cfg.dht_port } else { 0 };
                     let res = crate::connectivity::map_upnp_ports(tcp_p, tls_p, udp_p, dht_p).await;
                     let mut ext_ip = res.external_ip;
-                    if ext_ip.is_none_or(|ip| !ip.is_ipv4() || crate::rate_limit::is_private_or_local_ip(ip)) {
+                    if ext_ip.is_none_or(|ip| {
+                        !ip.is_ipv4() || crate::rate_limit::is_private_or_local_ip(ip)
+                    }) {
                         if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
                             ext_ip = Some(ip);
                         }
@@ -618,7 +660,9 @@ impl DcEngine {
                                 .map(|(_, port)| std::net::SocketAddr::new(ip, *port))
                         };
                         if ip.is_ipv4() && !crate::rate_limit::is_private_or_local_ip(ip) {
-                            if let (Some(udp), Some(address)) = (h_net.nmdc_udp.as_ref(), mapped("UDP")) {
+                            if let (Some(udp), Some(address)) =
+                                (h_net.nmdc_udp.as_ref(), mapped("UDP"))
+                            {
                                 udp.advertise(address);
                             }
                             h_net.transfers.set_nmdc_endpoints(
@@ -638,7 +682,8 @@ impl DcEngine {
                             .collect::<Vec<_>>()
                             .join(", ");
                         let now = chrono::Local::now().format("%H:%M");
-                        h_net.state.write().upnp_status = format!("UPnP: {summary} (обновлено {now})");
+                        h_net.state.write().upnp_status =
+                            format!("UPnP: {summary} (обновлено {now})");
                     } else if let Some(err) = res.errors.first() {
                         h_net.state.write().upnp_status = format!("UPnP: {err}");
                     }
@@ -928,7 +973,10 @@ impl DcEngineHandle {
                         });
                     }
                     next_search = Instant::now() + Duration::from_secs(8);
-                    searched.insert(item.tth, Instant::now() + Duration::from_secs(search_interval));
+                    searched.insert(
+                        item.tth,
+                        Instant::now() + Duration::from_secs(search_interval),
+                    );
                 }
             }
         }
@@ -1002,9 +1050,9 @@ impl DcEngineHandle {
             if !matches!(url.scheme(), "http" | "https")
                 || !url.username().is_empty()
                 || url.password().is_some()
-                || url
-                    .port()
-                    .is_some_and(|port| !matches!((url.scheme(), port), ("http", 80) | ("https", 443)))
+                || url.port().is_some_and(|port| {
+                    !matches!((url.scheme(), port), ("http", 80) | ("https", 443))
+                })
             {
                 return Err(error("Недопустимый адрес изображения хаба"));
             }
@@ -1194,6 +1242,7 @@ impl DcEngineHandle {
             hubs: st.hubs.values().cloned().collect(),
             public_hubs: st.public_hubs.clone(),
             search_results: st.search_results.clone(),
+            search_spy: st.search_spy.clone(),
             queue,
             transfers: self.transfers.active_snapshots(),
             share_files,
@@ -1237,14 +1286,14 @@ impl DcEngineHandle {
                 chat_only: st.config.nmdc_chat_only,
                 away: st.config.away,
                 away_message: st.config.away_message.clone(),
-                proxy: (st.config.proxy_enabled && !st.config.proxy_host.trim().is_empty()).then(|| {
-                    crate::hub::Socks5Config {
+                proxy: (st.config.proxy_enabled && !st.config.proxy_host.trim().is_empty()).then(
+                    || crate::hub::Socks5Config {
                         host: st.config.proxy_host.trim().to_owned(),
                         port: st.config.proxy_port,
                         user: st.config.proxy_user.clone(),
                         pass: st.config.proxy_pass.clone(),
-                    }
-                }),
+                    },
+                ),
                 url: trimmed.clone(),
                 failover_urls,
                 nick: fav
@@ -1370,7 +1419,10 @@ impl DcEngineHandle {
     pub async fn reconnect_saved_hubs(&self) {
         let (reopen, saved) = {
             let st = self.state.read();
-            (st.config.reopen_hubs_on_start, st.config.last_open_hubs.clone())
+            (
+                st.config.reopen_hubs_on_start,
+                st.config.last_open_hubs.clone(),
+            )
         };
         if !reopen {
             return;
@@ -1418,9 +1470,19 @@ impl DcEngineHandle {
                 let nick = parts.next().unwrap_or("").trim().to_owned();
                 let address = parts.next().unwrap_or("").trim().to_owned();
                 let reason = parts.next().unwrap_or("Redirected").trim().to_owned();
-                HubCommand::Redirect { nick, address, reason }
-            } else if let Some((target, message)) = text.strip_prefix("/mcto ").and_then(|line| line.split_once(' ')) {
-                HubCommand::MainChatTo { target: target.to_owned(), message: message.to_owned() }
+                HubCommand::Redirect {
+                    nick,
+                    address,
+                    reason,
+                }
+            } else if let Some((target, message)) = text
+                .strip_prefix("/mcto ")
+                .and_then(|line| line.split_once(' '))
+            {
+                HubCommand::MainChatTo {
+                    target: target.to_owned(),
+                    message: message.to_owned(),
+                }
             } else {
                 HubCommand::Say(text.to_string())
             };
@@ -1614,7 +1676,7 @@ impl DcEngineHandle {
             .read()
             .hub_txs
             .iter()
-            .filter(|(url, _)| hub.map_or(true, |selected| selected == url.as_str()))
+            .filter(|(url, _)| hub.is_none_or(|selected| selected == url.as_str()))
             .map(|(_, sender)| sender.clone())
             .collect();
         for tx in txs {
@@ -1636,6 +1698,18 @@ impl DcEngineHandle {
 
     pub fn clear_search_results(&self) {
         self.state.write().search_results.clear();
+    }
+
+    pub fn clear_search_spy(&self) {
+        self.state.write().search_spy.clear();
+    }
+
+    pub fn set_search_spy_paused(&self, paused: bool) {
+        self.state.write().search_spy_paused = paused;
+    }
+
+    pub fn search_spy_paused(&self) -> bool {
+        self.state.read().search_spy_paused
     }
 
     pub async fn add_magnet_from_chat(
@@ -1814,7 +1888,7 @@ impl DcEngineHandle {
         while let Some((directory, mut path)) = pending.pop() {
             if directory.name != "/" {
                 if !valid_download_component(&directory.name) {
-                    skipped += directory.total_files() as usize;
+                    skipped += directory.total_files();
                     continue;
                 }
                 path.push(&directory.name);
@@ -2125,5 +2199,89 @@ fn reload_ip_filter(ip_filter: &Arc<RwLock<IpFilter>>, rules: &[String]) {
     guard.clear();
     for cidr in rules {
         guard.add_cidr(cidr, "User rule");
+    }
+}
+
+fn record_search_spy(
+    entries: &mut Vec<SearchSpyEntry>,
+    hub_url: String,
+    query: String,
+    is_tth: bool,
+    now_str: String,
+    now_ts: i64,
+) {
+    let existing = if is_tth {
+        entries.iter_mut().find(|e| e.is_tth && e.query == query)
+    } else {
+        entries
+            .iter_mut()
+            .find(|e| !e.is_tth && e.query.eq_ignore_ascii_case(&query))
+    };
+    if let Some(entry) = existing {
+        entry.count = entry.count.saturating_add(1);
+        entry.hub_url = hub_url;
+        entry.last_seen = now_str;
+        entry.last_seen_ts = now_ts;
+        return;
+    }
+    if entries.len() >= 500 {
+        if let Some((oldest_idx, _)) = entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.last_seen_ts)
+        {
+            entries.swap_remove(oldest_idx);
+        }
+    }
+    entries.push(SearchSpyEntry {
+        query,
+        is_tth,
+        hub_url,
+        count: 1,
+        last_seen: now_str,
+        last_seen_ts: now_ts,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_spy_deduplicates_and_caps_at_500() {
+        let mut entries = Vec::new();
+        record_search_spy(
+            &mut entries,
+            "dchub://a:411".into(),
+            "Ubuntu".into(),
+            false,
+            "12:00:00".into(),
+            100,
+        );
+        record_search_spy(
+            &mut entries,
+            "dchub://b:411".into(),
+            "ubuntu".into(),
+            false,
+            "12:00:05".into(),
+            105,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 2);
+        assert_eq!(entries[0].hub_url, "dchub://b:411");
+        assert_eq!(entries[0].last_seen_ts, 105);
+
+        for i in 0..520 {
+            record_search_spy(
+                &mut entries,
+                "dchub://a:411".into(),
+                format!("query-{i}"),
+                false,
+                "12:01:00".into(),
+                200 + i as i64,
+            );
+        }
+        assert_eq!(entries.len(), 500);
+        assert!(!entries.iter().any(|e| e.last_seen_ts == 105));
     }
 }
