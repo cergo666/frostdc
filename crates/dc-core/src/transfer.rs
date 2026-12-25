@@ -224,6 +224,7 @@ pub struct TransferManager {
     ul_limiter: BandwidthLimiter,
     pub tcp_port: Arc<RwLock<u16>>,
     pub tls_port: Arc<RwLock<u16>>,
+    listener_tasks: Arc<parking_lot::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 pub struct TransferConfig {
@@ -268,7 +269,13 @@ impl TransferManager {
             ul_limiter: BandwidthLimiter::new(cfg.max_upload_kibs),
             tcp_port: Arc::new(RwLock::new(cfg.tcp_port)),
             tls_port: Arc::new(RwLock::new(cfg.tls_port)),
+            listener_tasks: Default::default(),
         }
+    }
+
+    pub fn set_ports(&self, tcp_port: u16, tls_port: u16) {
+        *self.tcp_port.write() = tcp_port;
+        *self.tls_port.write() = tls_port;
     }
 
     pub fn update_bandwidth_limits(&self, dl_kibs: u64, ul_kibs: u64) {
@@ -526,6 +533,9 @@ impl TransferManager {
 
     /// Starts TCP and TLS peer transfer listeners on the configured ports (best-effort; skips if bind fails).
     pub async fn start_listeners(&self, bind_addr: &str) -> (Option<u16>, Option<u16>) {
+        for handle in self.listener_tasks.lock().drain(..) {
+            handle.abort();
+        }
         let tcp_p = *self.tcp_port.read();
         let tcp_bound = self.spawn_listener(bind_addr, tcp_p, false).await;
         if let Some(p) = tcp_bound {
@@ -564,7 +574,7 @@ impl TransferManager {
         };
         let actual_port = listener.local_addr().ok()?.port();
         let mgr = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, peer_addr)) = listener.accept().await else {
                     continue;
@@ -619,7 +629,9 @@ impl TransferManager {
                     mgr_conn.active_connections.fetch_sub(1, Ordering::Relaxed);
                 });
             }
-        });
+        })
+        .abort_handle();
+        self.listener_tasks.lock().push(handle);
         Some(actual_port)
     }
 

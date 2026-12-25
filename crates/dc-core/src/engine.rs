@@ -138,6 +138,8 @@ pub struct EngineSnapshot {
     pub external_ip: String,
     #[serde(default)]
     pub upnp_status: String,
+    #[serde(default)]
+    pub active_mode: bool,
     pub keyprint: String,
     pub hubs: Vec<HubSnapshot>,
     pub public_hubs: Vec<PublicHubEntry>,
@@ -313,7 +315,7 @@ pub struct DcEngineHandle {
     queue_task: Arc<RwLock<Option<tokio::task::AbortHandle>>>,
     upnp_task: Arc<RwLock<Option<tokio::task::AbortHandle>>>,
     upnp_ports: Arc<RwLock<(u16, u16, u16, u16)>>,
-    nmdc_udp: Option<crate::nmdc_search::NmdcUdpSearch>,
+    nmdc_udp: Arc<RwLock<Option<crate::nmdc_search::NmdcUdpSearch>>>,
 }
 
 pub struct DcEngine {
@@ -451,7 +453,7 @@ impl DcEngine {
             queue_task: Default::default(),
             upnp_task: Default::default(),
             upnp_ports: Default::default(),
-            nmdc_udp,
+            nmdc_udp: Arc::new(RwLock::new(nmdc_udp)),
         };
 
         // Spawn event aggregator to keep in-memory snapshots updated.
@@ -637,62 +639,11 @@ impl DcEngine {
         let h_net = handle.clone();
         let upnp_handle = tokio::spawn(async move {
             loop {
-                let cfg = h_net.state.read().config.clone();
-                if matches!(cfg.incoming_mode, dc_storage::IncomingMode::Upnp) {
-                    let tcp_p = tcp_bound.unwrap_or(0);
-                    let tls_p = tls_bound.unwrap_or(0);
-                    let udp_p = h_net.nmdc_udp.as_ref().map_or(0, |udp| udp.port());
-                    let dht_p = if cfg.enable_dht { cfg.dht_port } else { 0 };
-                    let res = crate::connectivity::map_upnp_ports(tcp_p, tls_p, udp_p, dht_p).await;
-                    let mut ext_ip = res.external_ip;
-                    if ext_ip.is_none_or(|ip| {
-                        !ip.is_ipv4() || crate::rate_limit::is_private_or_local_ip(ip)
-                    }) {
-                        if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
-                            ext_ip = Some(ip);
-                        }
-                    }
-                    if let Some(ip) = ext_ip {
-                        let mapped = |label| {
-                            res.mapped_ports
-                                .iter()
-                                .find(|(kind, _)| kind == label)
-                                .map(|(_, port)| std::net::SocketAddr::new(ip, *port))
-                        };
-                        if ip.is_ipv4() && !crate::rate_limit::is_private_or_local_ip(ip) {
-                            if let (Some(udp), Some(address)) =
-                                (h_net.nmdc_udp.as_ref(), mapped("UDP"))
-                            {
-                                udp.advertise(address);
-                            }
-                            h_net.transfers.set_nmdc_endpoints(
-                                false,
-                                mapped("TCP").filter(|_| tcp_bound.is_some()),
-                                mapped("TLS").filter(|_| tls_bound.is_some()),
-                            );
-                        }
-                        h_net.state.write().external_ip = ip.to_string();
-                    }
-                    if !res.mapped_ports.is_empty() {
-                        *h_net.upnp_ports.write() = (tcp_p, tls_p, udp_p, dht_p);
-                        let summary = res
-                            .mapped_ports
-                            .iter()
-                            .map(|(k, p)| format!("{k}:{p}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let now = chrono::Local::now().format("%H:%M");
-                        h_net.state.write().upnp_status =
-                            format!("UPnP: {summary} (обновлено {now})");
-                    } else if let Some(err) = res.errors.first() {
-                        h_net.state.write().upnp_status = format!("UPnP: {err}");
-                    }
-                } else {
-                    if h_net.state.read().external_ip.is_empty() {
-                        if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
-                            h_net.state.write().external_ip = ip.to_string();
-                        }
-                    }
+                h_net.apply_upnp_or_external_ip().await;
+                if !matches!(
+                    h_net.state.read().config.incoming_mode,
+                    dc_storage::IncomingMode::Upnp
+                ) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_secs(1800)).await;
@@ -1238,6 +1189,8 @@ impl DcEngineHandle {
             cid: pid.to_cid().to_base32(),
             external_ip: st.external_ip.clone(),
             upnp_status: st.upnp_status.clone(),
+            active_mode: !matches!(st.config.incoming_mode, dc_storage::IncomingMode::Passive)
+                && self.transfers.nmdc_endpoint(false, false).is_some(),
             keyprint: self.tls.keyprint.clone(),
             hubs: st.hubs.values().cloned().collect(),
             public_hubs: st.public_hubs.clone(),
@@ -1279,7 +1232,7 @@ impl DcEngineHandle {
                 .find(|hub| hub.address == trimmed || hub.secure_address == trimmed);
             let pid = Pid::from_str(&st.config.pid).unwrap_or_else(|_| Pid::generate());
             let hub_cfg = HubConfig {
-                udp_search: self.nmdc_udp.clone(),
+                udp_search: self.nmdc_udp.read().clone(),
                 transfers: self.transfers.clone(),
                 fdcx_relay: crate::nmdc_fdcx::relay_endpoint(&st.config.fdcx_relay),
                 ip64: st.config.nmdc_ip64,
@@ -2139,8 +2092,161 @@ impl DcEngineHandle {
         Ok(report)
     }
 
+    pub async fn reapply_network_ports(&self) -> String {
+        let old_ports = *self.upnp_ports.read();
+        if old_ports != (0, 0, 0, 0) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::connectivity::unmap_upnp_ports(
+                    old_ports.0,
+                    old_ports.1,
+                    old_ports.2,
+                    old_ports.3,
+                ),
+            )
+            .await;
+            *self.upnp_ports.write() = (0, 0, 0, 0);
+        }
+
+        let cfg = self.state.read().config.clone();
+        let bind = if cfg.nmdc_ip64 && matches!(cfg.bind_address.as_str(), "0.0.0.0" | "") {
+            "::"
+        } else {
+            &cfg.bind_address
+        };
+
+        self.transfers.set_nmdc_endpoints(false, None, None);
+        self.transfers.set_nmdc_endpoints(true, None, None);
+        self.transfers.set_ports(cfg.tcp_port, cfg.tls_port);
+        let (tcp_bound, tls_bound) = self.transfers.start_listeners(bind).await;
+
+        if matches!(cfg.incoming_mode, dc_storage::IncomingMode::Passive) {
+            if let Some(udp) = self.nmdc_udp.read().as_ref() {
+                udp.clear_advertised();
+            }
+        } else {
+            let existing_udp = self.nmdc_udp.read().clone();
+            if let Some(udp) = existing_udp {
+                let _ = udp
+                    .rebind(bind, cfg.udp_port, cfg.allow_private_peers)
+                    .await;
+            } else if let Ok(udp) = crate::nmdc_search::NmdcUdpSearch::bind(
+                bind,
+                cfg.udp_port,
+                cfg.allow_private_peers,
+                self.events.clone(),
+            )
+            .await
+            {
+                *self.nmdc_udp.write() = Some(udp);
+            }
+        }
+
+        if matches!(cfg.incoming_mode, dc_storage::IncomingMode::Direct) {
+            if let Ok(ip) = cfg.external_ip.parse::<std::net::Ipv4Addr>() {
+                let address = |port: u16| std::net::SocketAddr::from((ip, port));
+                self.transfers.set_nmdc_endpoints(
+                    false,
+                    tcp_bound.map(address),
+                    tls_bound.map(address),
+                );
+                if let Some(udp) = self.nmdc_udp.read().as_ref() {
+                    udp.advertise(address(udp.port()));
+                }
+            }
+        }
+
+        let status = self.apply_upnp_or_external_ip().await;
+        let txs: Vec<_> = self.state.read().hub_txs.values().cloned().collect();
+        for tx in txs {
+            let _ = tx
+                .send(HubCommand::SetAway {
+                    away: cfg.away,
+                    message: cfg.away_message.clone(),
+                })
+                .await;
+        }
+        status
+    }
+
+    async fn apply_upnp_or_external_ip(&self) -> String {
+        let cfg = self.state.read().config.clone();
+        if !matches!(cfg.incoming_mode, dc_storage::IncomingMode::Upnp) {
+            if self.state.read().external_ip.is_empty() {
+                if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
+                    self.state.write().external_ip = ip.to_string();
+                }
+            }
+            let status = if matches!(cfg.incoming_mode, dc_storage::IncomingMode::Direct) {
+                format!(
+                    "Прямое соединение (TCP:{}, TLS:{}, UDP:{})",
+                    *self.transfers.tcp_port.read(),
+                    *self.transfers.tls_port.read(),
+                    self.nmdc_udp.read().as_ref().map_or(0, |u| u.port()),
+                )
+            } else {
+                "Пассивный режим".to_owned()
+            };
+            self.state.write().upnp_status = status.clone();
+            return status;
+        }
+
+        let tcp_p = *self.transfers.tcp_port.read();
+        let tls_p = *self.transfers.tls_port.read();
+        let udp_p = self.nmdc_udp.read().as_ref().map_or(0, |udp| udp.port());
+        let dht_p = if cfg.enable_dht { cfg.dht_port } else { 0 };
+        let res = crate::connectivity::map_upnp_ports(tcp_p, tls_p, udp_p, dht_p).await;
+        let mut ext_ip = res.external_ip;
+        if ext_ip.is_none_or(|ip| !ip.is_ipv4() || crate::rate_limit::is_private_or_local_ip(ip)) {
+            if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
+                ext_ip = Some(ip);
+            }
+        }
+        if let Some(ip) = ext_ip {
+            let mapped = |label| {
+                res.mapped_ports
+                    .iter()
+                    .find(|(kind, _)| kind == label)
+                    .map(|(_, port)| std::net::SocketAddr::new(ip, *port))
+            };
+            if ip.is_ipv4() && !crate::rate_limit::is_private_or_local_ip(ip) {
+                if let (Some(udp), Some(address)) = (self.nmdc_udp.read().as_ref(), mapped("UDP")) {
+                    udp.advertise(address);
+                }
+                self.transfers.set_nmdc_endpoints(
+                    false,
+                    mapped("TCP").filter(|_| tcp_p != 0),
+                    mapped("TLS").filter(|_| tls_p != 0),
+                );
+            }
+            self.state.write().external_ip = ip.to_string();
+        }
+        let status = if !res.mapped_ports.is_empty() {
+            *self.upnp_ports.write() = (tcp_p, tls_p, udp_p, dht_p);
+            let summary = res
+                .mapped_ports
+                .iter()
+                .map(|(k, p)| format!("{k}:{p}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let now = chrono::Local::now().format("%H:%M");
+            if res.errors.is_empty() {
+                format!("UPnP: {summary} (обновлено {now})")
+            } else {
+                format!("UPnP: {summary} · ошибки: {}", res.errors.join("; "))
+            }
+        } else if let Some(err) = res.errors.first() {
+            format!("UPnP: {err}")
+        } else {
+            "UPnP: порты не настроены".to_owned()
+        };
+        self.state.write().upnp_status = status.clone();
+        status
+    }
+
     pub async fn shutdown(&self) {
-        if let Some(udp) = &self.nmdc_udp {
+        let udp_opt = self.nmdc_udp.read().clone();
+        if let Some(udp) = udp_opt {
             udp.stop();
         }
         if let Some(task) = self.queue_task.write().take() {

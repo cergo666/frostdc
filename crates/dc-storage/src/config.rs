@@ -163,7 +163,7 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self {
+        let mut cfg = Self {
             nick: "FrostDCUser".to_string(),
             away: false,
             away_message: String::new(),
@@ -274,7 +274,9 @@ impl Default for AppConfig {
             proxy_port: 1080,
             proxy_user: String::new(),
             proxy_pass: String::new(),
-        }
+        };
+        cfg.randomize_ports();
+        cfg
     }
 }
 
@@ -291,6 +293,32 @@ pub struct AdlRuleRecord {
 }
 
 impl AppConfig {
+    /// Picks four distinct random high ports in `15000..=45000` for TCP, UDP, TLS, and DHT.
+    pub fn randomize_ports(&mut self) {
+        const MIN: u16 = 15_000;
+        const SPAN: u32 = 30_001; // 15000..=45000
+        let mut picked = [0u16; 4];
+        let mut idx = 0;
+        while idx < picked.len() {
+            let bytes = Pid::generate().0;
+            for chunk in bytes.0.as_chunks::<2>().0 {
+                if idx >= picked.len() {
+                    break;
+                }
+                let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let candidate = MIN + (u32::from(raw) % SPAN) as u16;
+                if !picked[..idx].contains(&candidate) {
+                    picked[idx] = candidate;
+                    idx += 1;
+                }
+            }
+        }
+        self.tcp_port = picked[0];
+        self.udp_port = picked[1];
+        self.tls_port = picked[2];
+        self.dht_port = picked[3];
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).unwrap_or_default(),
@@ -355,5 +383,22 @@ impl FavoritesFile {
         let text = toml::to_string_pretty(self)?;
         std::fs::write(path, text)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn randomize_ports_picks_distinct_high_ports() {
+        let mut cfg = AppConfig::default();
+        cfg.randomize_ports();
+        let ports = [cfg.tcp_port, cfg.udp_port, cfg.tls_port, cfg.dht_port];
+        for p in ports {
+            assert!((15_000..=45_000).contains(&p), "port {p} out of range");
+        }
+        let uniq: std::collections::HashSet<u16> = ports.into_iter().collect();
+        assert_eq!(uniq.len(), 4);
     }
 }

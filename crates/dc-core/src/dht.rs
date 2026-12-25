@@ -9,7 +9,7 @@ use dc_proto::{
     DEFAULT_K_BUCKET_SIZE,
 };
 use dc_storage::Storage;
-use flate2::read::ZlibDecoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
 use parking_lot::Mutex;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -316,6 +316,7 @@ async fn send_dht_msg(socket: &UdpSocket, dht_key: &Cid, node: &DhtNode, msg: &m
 async fn fetch_bootstrap_nodes(urls: &[String], my_cid: &Cid, udp_port: u16) -> Vec<DhtNode> {
     let client = match reqwest::Client::builder()
         .user_agent(BOOTSTRAP_USER_AGENT)
+        .no_gzip()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -338,15 +339,8 @@ async fn fetch_bootstrap_nodes(urls: &[String], my_cid: &Cid, udp_port: u16) -> 
         let Ok(bytes) = resp.bytes().await else {
             continue;
         };
-        let xml = if bytes.starts_with(b"<?xml") || bytes.starts_with(b"<Nodes") {
-            String::from_utf8_lossy(&bytes).into_owned()
-        } else {
-            let mut dec = ZlibDecoder::new(&bytes[..]);
-            let mut out = Vec::new();
-            if dec.read_to_end(&mut out).is_err() {
-                continue;
-            }
-            String::from_utf8_lossy(&out).into_owned()
+        let Some(xml) = decode_bootstrap_xml(&bytes) else {
+            continue;
         };
         if let Ok((nodes, _)) = parse_nodes_xml(&xml) {
             if !nodes.is_empty() {
@@ -357,9 +351,64 @@ async fn fetch_bootstrap_nodes(urls: &[String], my_cid: &Cid, udp_port: u16) -> 
     Vec::new()
 }
 
+fn decode_bootstrap_xml(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(b"<?xml") || bytes.starts_with(b"<Nodes") {
+        return Some(String::from_utf8_lossy(bytes).into_owned());
+    }
+    let mut zlib = ZlibDecoder::new(bytes);
+    let mut out = Vec::new();
+    if zlib.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(String::from_utf8_lossy(&out).into_owned());
+    }
+    let mut gzip = GzDecoder::new(bytes);
+    out.clear();
+    if gzip.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(String::from_utf8_lossy(&out).into_owned());
+    }
+    None
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::{GzEncoder, ZlibEncoder};
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn decode_bootstrap_xml_handles_plain_zlib_and_gzip() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><Nodes><Node CID="L5DDYHM5ENIGMEAP5XMWQEQCKJPJMVNERTWRAOY" I4="2.26.68.146" U4="6250"/></Nodes>"#;
+        assert_eq!(decode_bootstrap_xml(xml.as_bytes()).as_deref(), Some(xml));
+
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(xml.as_bytes()).unwrap();
+        let z_bytes = z.finish().unwrap();
+        assert_eq!(decode_bootstrap_xml(&z_bytes).as_deref(), Some(xml));
+
+        let mut g = GzEncoder::new(Vec::new(), Compression::default());
+        g.write_all(xml.as_bytes()).unwrap();
+        let g_bytes = g.finish().unwrap();
+        assert_eq!(decode_bootstrap_xml(&g_bytes).as_deref(), Some(xml));
+    }
+
+    #[tokio::test]
+    #[ignore = "queries live StrongDC++ DHT bootstrap server"]
+    async fn dht_bootstrap_live() {
+        let cid = dc_proto::Pid::generate().to_cid();
+        let nodes = fetch_bootstrap_nodes(
+            &[dc_storage::DEFAULT_DHT_BOOTSTRAP_URLS[0].to_string()],
+            &cid,
+            26250,
+        )
+        .await;
+        println!("DHT bootstrap nodes: {}", nodes.len());
+        assert!(!nodes.is_empty());
+    }
 }

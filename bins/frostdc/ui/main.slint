@@ -225,6 +225,8 @@ export component MainWindow inherits Window {
     in property <string> version;
     in property <bool> busy;
     in property <bool> online;
+    in property <bool> active-conn;
+    in property <string> conn-mode: "Пассивный";
     in property <image> profile-avatar;
     in property <[Entry]> rows;
     in property <[Entry]> hubs;
@@ -650,6 +652,10 @@ export component MainWindow inherits Window {
                                     Label { text: "UDP"; } Field { value <=> root.udp; }
                                     Label { text: "TLS"; } Field { value <=> root.tls; }
                                 }
+                                HorizontalLayout { alignment: start; spacing: 8px;
+                                    Tool { icon: @image-url("icons/refresh-cw.svg"); label: "Рандомизировать порты"; clicked => { root.action("randomize-ports", ""); } }
+                                    Hint { text: "Случайные порты 15000–45000 с обновлением UPnP"; }
+                                }
                                 CheckBox { text: "Только чат на NMDC-хабах"; checked <=> root.chat-only; }
                                 CheckBox { text: "IPv4 и IPv6 через IP64"; checked <=> root.ip64; }
                                 if root.ip64 && root.mode != 2: HorizontalLayout { spacing: 10px;
@@ -665,7 +671,7 @@ export component MainWindow inherits Window {
                                     Field { value <=> root.proxy-user; hint: "Логин (опц.)"; }
                                     Field { value <=> root.proxy-pass; hint: "Пароль"; }
                                 }
-                                Hint { text: "Изменения вступят в силу при следующем запуске."; }
+                                Hint { text: "Порты и UPnP применяются сразу; изменение DHT-порта требует перезапуска."; }
                             }
                             if root.section == 2: VerticalLayout { spacing: 9px;
                                 Heading { text: "Папки и ограничения"; }
@@ -838,6 +844,10 @@ export component MainWindow inherits Window {
             HorizontalLayout { padding-left: 14px; padding-right: 10px; spacing: 10px;
                 VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.online ? Ink.green : Ink.dim; } }
                 Hint { horizontal-stretch: 1; text: root.network; }
+                HorizontalLayout { spacing: 5px;
+                    VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.active-conn ? Ink.green : #f59e0b; } }
+                    Hint { text: root.conn-mode; }
+                }
                 Hint { text: root.stats; horizontal-alignment: right; }
                 Label { text: root.speed; width: 216px; horizontal-alignment: right; font-size: 12px; }
                 Tool { icon: @image-url("icons/panel-bottom.svg"); plain: true; active: root.dock; clicked => { root.dock = !root.dock; root.save-layout(); } }

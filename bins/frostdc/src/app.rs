@@ -978,13 +978,34 @@ impl State {
                 c.transfer_dock_size = ui.get_dock_size();
                 engine.save_config(c)?;
             }
+            "randomize-ports" => {
+                let mut c = engine.config();
+                c.randomize_ports();
+                engine.save_config(c)?;
+                settings::load(ui, &engine.config());
+                ui.set_notice("Порты рандомизированы, обновляем UPnP…".into());
+                tokio::spawn(async move {
+                    let status = engine.reapply_network_ports().await;
+                    let _ = tx.send(Event::Notice(status));
+                });
+            }
             "save" => {
-                let updated = settings::read(ui, engine.config())?;
+                let prev = engine.config();
+                let updated = settings::read(ui, prev.clone())?;
+                let net_changed = updated.incoming_mode != prev.incoming_mode
+                    || updated.tcp_port != prev.tcp_port
+                    || updated.udp_port != prev.udp_port
+                    || updated.tls_port != prev.tls_port
+                    || updated.external_ip != prev.external_ip;
                 let (away, away_message) = (updated.away, updated.away_message.clone());
                 engine.save_config(updated)?;
                 settings::load(ui, &engine.config());
                 tokio::spawn(async move {
                     let _ = engine.set_away(away, away_message).await;
+                    if net_changed {
+                        let status = engine.reapply_network_ports().await;
+                        let _ = tx.send(Event::Notice(status));
+                    }
                 });
                 ui.set_notice("Настройки сохранены".into());
             }

@@ -477,6 +477,19 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
         )
         .into(),
     );
+    ui.set_active_conn(s.active_mode);
+    ui.set_conn_mode(
+        if s.active_mode {
+            if matches!(s.config.incoming_mode, dc_storage::IncomingMode::Upnp) {
+                "Активный (UPnP)"
+            } else {
+                "Активный"
+            }
+        } else {
+            "Пассивный"
+        }
+        .into(),
+    );
     let hash = &s.hash_progress;
     ui.set_stats(
         if hash.active {
