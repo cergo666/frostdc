@@ -535,6 +535,21 @@ pub fn render(ui: &MainWindow, state: &crate::app::State) {
         ));
     }
     if ui.get_page() == 6 && ui.get_section() == 8 {
+        if !s.upnp_status.is_empty() {
+            let mode_label = match s.config.incoming_mode {
+                dc_storage::IncomingMode::Upnp => "UPnP",
+                dc_storage::IncomingMode::Direct => "Прямой",
+                dc_storage::IncomingMode::Passive => "Пассивный",
+            };
+            let ip4_label = if s.external_ip.is_empty() {
+                "авто"
+            } else {
+                s.external_ip.as_str()
+            };
+            ui.set_port_summary(
+                format!("Режим: {mode_label} · IPv4: {ip4_label} · {}", s.upnp_status).into(),
+            );
+        }
         let diag_filter = ui.get_diagnostics_filter().trim().to_lowercase();
         let diag_dir = ui.get_diagnostics_direction();
         let records = s

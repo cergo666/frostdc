@@ -1,6 +1,7 @@
 //! Top-level async `DcEngine` coordinating hubs, DHT, GeoIP, Hublists, Storage, Indexer, and Transfers.
 
-use crate::connectivity::{discover_external_ip, map_upnp_ports};
+use crate::connectivity::discover_external_ip;
+use std::time::Duration;
 use crate::dht::{spawn_dht, DhtHandle};
 use crate::geoip::GeoIpService;
 use crate::hub::{spawn_hub, HubCommand, HubConfig};
@@ -125,6 +126,8 @@ pub struct EngineSnapshot {
     pub nick: String,
     pub cid: String,
     pub external_ip: String,
+    #[serde(default)]
+    pub upnp_status: String,
     pub keyprint: String,
     pub hubs: Vec<HubSnapshot>,
     pub public_hubs: Vec<PublicHubEntry>,
@@ -272,6 +275,7 @@ struct EngineState {
     filelists: HashMap<String, DirectoryNode>,
     filelist_sources: HashMap<String, (String, String)>,
     external_ip: String,
+    upnp_status: String,
 }
 
 #[derive(Clone)]
@@ -288,6 +292,8 @@ pub struct DcEngineHandle {
     hash_progress: Arc<RwLock<HashProgress>>,
     events: broadcast::Sender<EngineEvent>,
     queue_task: Arc<RwLock<Option<tokio::task::AbortHandle>>>,
+    upnp_task: Arc<RwLock<Option<tokio::task::AbortHandle>>>,
+    upnp_ports: Arc<RwLock<(u16, u16, u16, u16)>>,
     nmdc_udp: Option<crate::nmdc_search::NmdcUdpSearch>,
 }
 
@@ -405,6 +411,7 @@ impl DcEngine {
             search_results: Vec::new(),
             filelists: HashMap::new(),
             filelist_sources: HashMap::new(),
+            upnp_status: String::new(),
         }));
 
         let dht_holder = Arc::new(RwLock::new(None));
@@ -421,6 +428,8 @@ impl DcEngine {
             hash_progress,
             events: events.clone(),
             queue_task: Default::default(),
+            upnp_task: Default::default(),
+            upnp_ports: Default::default(),
             nmdc_udp,
         };
 
@@ -584,45 +593,67 @@ impl DcEngine {
             }
         }
 
-        // Background external IP discovery & UPnP (non-blocking)
+        // Background external IP discovery & periodic UPnP renewal (every 30 min)
         let h_net = handle.clone();
-        tokio::spawn(async move {
-            let cfg = h_net.state.read().config.clone();
-            if matches!(cfg.incoming_mode, dc_storage::IncomingMode::Upnp) {
-                let res = map_upnp_ports(
-                    tcp_bound.unwrap_or(0),
-                    tls_bound.unwrap_or(0),
-                    h_net.nmdc_udp.as_ref().map_or(0, |udp| udp.port()),
-                    cfg.dht_port,
-                )
-                .await;
-                if let Some(ip) = res.external_ip {
-                    let mapped = |label| {
-                        res.mapped_ports
-                            .iter()
-                            .find(|(kind, _)| kind == label)
-                            .map(|(_, port)| std::net::SocketAddr::new(ip, *port))
-                    };
-                    if ip.is_ipv4() && !crate::rate_limit::is_private_or_local_ip(ip) {
-                        if let (Some(udp), Some(address)) = (h_net.nmdc_udp.as_ref(), mapped("UDP"))
-                        {
-                            udp.advertise(address);
+        let upnp_handle = tokio::spawn(async move {
+            loop {
+                let cfg = h_net.state.read().config.clone();
+                if matches!(cfg.incoming_mode, dc_storage::IncomingMode::Upnp) {
+                    let tcp_p = tcp_bound.unwrap_or(0);
+                    let tls_p = tls_bound.unwrap_or(0);
+                    let udp_p = h_net.nmdc_udp.as_ref().map_or(0, |udp| udp.port());
+                    let dht_p = if cfg.enable_dht { cfg.dht_port } else { 0 };
+                    let res = crate::connectivity::map_upnp_ports(tcp_p, tls_p, udp_p, dht_p).await;
+                    let mut ext_ip = res.external_ip;
+                    if ext_ip.is_none_or(|ip| !ip.is_ipv4() || crate::rate_limit::is_private_or_local_ip(ip)) {
+                        if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
+                            ext_ip = Some(ip);
                         }
-                        h_net.transfers.set_nmdc_endpoints(
-                            false,
-                            mapped("TCP").filter(|_| tcp_bound.is_some()),
-                            mapped("TLS").filter(|_| tls_bound.is_some()),
-                        );
                     }
-                    h_net.state.write().external_ip = ip.to_string();
+                    if let Some(ip) = ext_ip {
+                        let mapped = |label| {
+                            res.mapped_ports
+                                .iter()
+                                .find(|(kind, _)| kind == label)
+                                .map(|(_, port)| std::net::SocketAddr::new(ip, *port))
+                        };
+                        if ip.is_ipv4() && !crate::rate_limit::is_private_or_local_ip(ip) {
+                            if let (Some(udp), Some(address)) = (h_net.nmdc_udp.as_ref(), mapped("UDP")) {
+                                udp.advertise(address);
+                            }
+                            h_net.transfers.set_nmdc_endpoints(
+                                false,
+                                mapped("TCP").filter(|_| tcp_bound.is_some()),
+                                mapped("TLS").filter(|_| tls_bound.is_some()),
+                            );
+                        }
+                        h_net.state.write().external_ip = ip.to_string();
+                    }
+                    if !res.mapped_ports.is_empty() {
+                        *h_net.upnp_ports.write() = (tcp_p, tls_p, udp_p, dht_p);
+                        let summary = res
+                            .mapped_ports
+                            .iter()
+                            .map(|(k, p)| format!("{k}:{p}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let now = chrono::Local::now().format("%H:%M");
+                        h_net.state.write().upnp_status = format!("UPnP: {summary} (обновлено {now})");
+                    } else if let Some(err) = res.errors.first() {
+                        h_net.state.write().upnp_status = format!("UPnP: {err}");
+                    }
+                } else {
+                    if h_net.state.read().external_ip.is_empty() {
+                        if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
+                            h_net.state.write().external_ip = ip.to_string();
+                        }
+                    }
+                    break;
                 }
-            }
-            if h_net.state.read().external_ip.is_empty() {
-                if let Some(ip) = discover_external_ip(&cfg.external_ip_v4_urls).await {
-                    h_net.state.write().external_ip = ip.to_string();
-                }
+                tokio::time::sleep(Duration::from_secs(1800)).await;
             }
         });
+        *handle.upnp_task.write() = Some(upnp_handle.abort_handle());
 
         // Background GeoIP auto-update if missing
         if config.enable_geoip && config.auto_update_geoip && !geoip.is_loaded() {
@@ -1158,6 +1189,7 @@ impl DcEngineHandle {
             nick: st.config.nick.clone(),
             cid: pid.to_cid().to_base32(),
             external_ip: st.external_ip.clone(),
+            upnp_status: st.upnp_status.clone(),
             keyprint: self.tls.keyprint.clone(),
             hubs: st.hubs.values().cloned().collect(),
             public_hubs: st.public_hubs.clone(),
@@ -2039,6 +2071,17 @@ impl DcEngineHandle {
         }
         if let Some(task) = self.queue_task.write().take() {
             task.abort();
+        }
+        if let Some(task) = self.upnp_task.write().take() {
+            task.abort();
+        }
+        let (tcp_p, tls_p, udp_p, dht_p) = *self.upnp_ports.read();
+        if tcp_p != 0 || tls_p != 0 || udp_p != 0 || dht_p != 0 {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::connectivity::unmap_upnp_ports(tcp_p, tls_p, udp_p, dht_p),
+            )
+            .await;
         }
         let txs: Vec<mpsc::Sender<HubCommand>> = self
             .state
