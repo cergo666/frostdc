@@ -28,6 +28,8 @@ use tracing::{info, warn};
 #[derive(Debug)]
 pub enum HubCommand {
     Say(String),
+    ChangeNick(String),
+    MainChatTo { target: String, message: String },
     PrivateMessage {
         target: String,
         message: String,
@@ -90,6 +92,7 @@ pub struct HubConfig {
     pub max_line_bytes: usize,
     pub allow_private_peers: bool,
     pub ip64: bool,
+    pub chat_only: bool,
     pub fdcx_relay: Option<HubUrl>,
 }
 
@@ -430,6 +433,7 @@ fn user_command_text(
 type PeerReply = oneshot::Sender<Result<Vec<u8>, CoreError>>;
 
 struct PeerRequest {
+    actm: bool,
     nick: String,
     identifier: String,
     download: Option<crate::transfer::NmdcDownload>,
@@ -481,6 +485,7 @@ struct NatRound {
 }
 
 fn nmdc_myinfo(cfg: &HubConfig, active: bool, nat: bool, ip64: bool, ipv4: bool) -> String {
+    let active = active && !cfg.chat_only;
     let mode_for = |v6| {
         if cfg.transfers.nmdc_endpoint(false, v6).is_some()
             || cfg.transfers.nmdc_endpoint(true, v6).is_some()
@@ -490,7 +495,7 @@ fn nmdc_myinfo(cfg: &HubConfig, active: bool, nat: bool, ip64: bool, ipv4: bool)
             'P'
         }
     };
-    let mode = if ip64 {
+    let mode = if ip64 && !cfg.chat_only {
         format!(
             "{}{}",
             if ipv4 { mode_for(false) } else { 'N' },
@@ -503,15 +508,21 @@ fn nmdc_myinfo(cfg: &HubConfig, active: bool, nat: bool, ip64: bool, ipv4: bool)
             "P".to_owned()
         }
     };
-    let flag = if nat { '\x31' } else { '\x11' };
+    let flag = if cfg.chat_only {
+        '\x01'
+    } else if nat {
+        '\x31'
+    } else {
+        '\x11'
+    };
     format!(
         "$MyINFO $ALL {} {}<FrostDC V:{},M:{mode},H:1/0/0,S:{}>$ $100{flag}${}${}$|",
         cfg.nick,
         dc_proto::escape_nmdc(&cfg.description),
         env!("CARGO_PKG_VERSION"),
-        cfg.slots,
+        if cfg.chat_only { 0 } else { cfg.slots },
         dc_proto::escape_nmdc(&cfg.email),
-        cfg.share_bytes
+        if cfg.chat_only { 0 } else { cfg.share_bytes }
     )
 }
 
@@ -611,6 +622,11 @@ fn start_ccpm(
     )
 }
 
+fn valid_nmdc_command_nick(nick: &str) -> bool {
+    !nick.is_empty() && nick.len() <= 160
+        && !nick.chars().any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '$' | '|' | '<' | '>'))
+}
+
 fn valid_ccpm_peer(cfg: &HubConfig, users: &HashMap<String, OnlineUser>, nick: &str) -> bool {
     nick != cfg.nick
         && !nick.contains([' ', '|', '$'])
@@ -678,6 +694,10 @@ async fn run_nmdc_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let cfg = &mut cfg.clone();
+    let mut nick_change = false;
+    let mut mcto = false;
+    let mut proposed_nick: Option<(String, Instant)> = None;
     let mut enc = NmdcEncoding::from_label(&cfg.encoding);
     let mut detecting = cfg.encoding.eq_ignore_ascii_case("auto");
     let mut operators = std::collections::HashSet::new();
@@ -700,6 +720,9 @@ where
     let mut avatar_supported = false;
     let mut published_avatar: Option<String> = None;
     let mut tls_supported = false;
+    let mut short_tth = false;
+    let mut actm = false;
+    let mut actm_id = rand::random::<u16>();
     let mut peer_tls = std::collections::HashSet::new();
     let mut nat_peers = std::collections::HashSet::new();
     let mut nat_ip6 = false;
@@ -883,6 +906,10 @@ where
                         if disconnected { return false; }
                     }
                     HubCommand::Fetch { nick, identifier, download, reply } => {
+                        if cfg.chat_only {
+                            let _ = reply.send(Err(request_error("Для NMDC включён режим «Только чат»")));
+                            continue;
+                        }
                         if let Some(crate::transfer::NmdcDownload::Wallet(wallet)) = download.as_ref() {
                             if let Some(channel) = ccpm_channels.get(&nick).filter(|channel| channel.ready) {
                                 if let Err(error) = channel.sender.try_send(crate::nmdc_ccpm::Command::VerifyWallet(wallet.clone(), reply)) {
@@ -949,9 +976,37 @@ where
                             continue;
                         }
                         report_hub_command(events, &cfg.url, true, "$RevConnectToMe");
-                        let line = format!("$RevConnectToMe {} {nick}|", cfg.nick);
+                        let line = if actm && !secure && peer_active != Some(false) { format!("$RCTM {nick}|") } else { format!("$RevConnectToMe {} {nick}|", cfg.nick) };
                         if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
-                        request = Some(PeerRequest { nick, identifier, download, reply, deadline: Instant::now() + Duration::from_secs(30) });
+                        request = Some(PeerRequest { actm: line.starts_with("$RCTM "), nick, identifier, download, reply, deadline: Instant::now() + Duration::from_secs(30) });
+                    }
+                    HubCommand::ChangeNick(new_nick) => {
+                        if !authenticated || !nick_change || !valid_nmdc_command_nick(&new_nick)
+                            || enc.decode(&enc.encode(&new_nick)) != new_nick || users.contains_key(&new_nick)
+                        {
+                            let _ = events.send(EngineEvent::HubDiagnostic {
+                                hub_url: cfg.url.clone(), message: "Хаб не согласовал смену ника или ник недопустим".into(),
+                            });
+                            continue;
+                        }
+                        if proposed_nick.as_ref().is_some_and(|(_, expires)| *expires > Instant::now()) { continue; }
+                        let line = format!("$NickChange {} {new_nick}|", cfg.nick);
+                        if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                        proposed_nick = Some((new_nick, Instant::now() + Duration::from_secs(15)));
+                    }
+                    HubCommand::MainChatTo { target, message } => {
+                        if !authenticated || !mcto || !valid_nmdc_command_nick(&target) || !users.contains_key(&target) {
+                            let _ = events.send(EngineEvent::HubDiagnostic {
+                                hub_url: cfg.url.clone(), message: "Хаб не согласовал MCTo или участник недоступен".into(),
+                            });
+                            continue;
+                        }
+                        let line = format!("$MCTo: {target} ${} {}|", cfg.nick, dc_proto::escape_nmdc(&message));
+                        if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                        let _ = events.send(EngineEvent::Chat(ChatMessage {
+                            hub_url: cfg.url.clone(), from: cfg.nick.clone(), to: Some(target), text: message,
+                            timestamp: Utc::now().timestamp(), is_pm: false, outgoing: true,
+                        }));
                     }
                     HubCommand::Say(text) => {
                         let line = format!("<{}> {}|", cfg.nick, dc_proto::escape_nmdc(&text));
@@ -1001,6 +1056,10 @@ where
                         });
                     }
                     HubCommand::OpenPrivateChannel { target, reply } => {
+                        if cfg.chat_only {
+                            let _ = reply.send(Err(request_error("Для NMDC включён режим «Только чат»")));
+                            continue;
+                        }
                         if !authenticated || !ccpm_supported || !tls_supported || !valid_ccpm_peer(cfg, &users, &target) {
                             let _ = reply.send(Err(request_error("Прямой личный чат CCPM недоступен")));
                             continue;
@@ -1064,6 +1123,7 @@ where
                         }
                     }
                     HubCommand::Search { text, tth, .. } => {
+                        if cfg.chat_only { continue; }
                         let active = cfg.udp_search.as_ref().and_then(|udp| udp.endpoint(ip64 && hub_is_v6)).zip(remote_addr)
                             .filter(|_| cfg.transfers.nmdc_endpoint(false, ip64 && hub_is_v6).is_some());
                         let source = active.map(|(address, _)|address.to_string()).unwrap_or_else(|| format!("Hub:{}", cfg.nick));
@@ -1072,7 +1132,12 @@ where
                             advertised_active = true;
                         }
                         let line = if let Some(ref h) = tth {
+                            if short_tth && h.parse::<dc_proto::TthValue>().is_ok() {
+                                if active.is_some() { format!("$SA {h} {source}|") }
+                                else { format!("$SP {h} {}|", cfg.nick) }
+                            } else {
                             format!("$Search {source} F?T?0?9?TTH:{h}|")
+                            }
                         } else {
                             let q = dc_proto::escape_nmdc(&text).replace(' ', "$");
                             format!("$Search {source} F?F?0?1?{q}|")
@@ -1159,12 +1224,29 @@ where
                     let frame_encoding = if cfg.encoding.eq_ignore_ascii_case("auto") && frame.starts_with(b"$SR ") {
                         detect_charset(frame).unwrap_or_else(|| enc.clone())
                     } else { enc.clone() };
-                    match NmdcCommand::parse_bytes(frame, &frame_encoding) {
+                    if cfg.chat_only && matches!(name, b"$Search" | b"$SR" | b"$SA" | b"$SP" | b"$ConnectToMe" | b"$RevConnectToMe") {
+                        continue;
+                    }
+                    let command = NmdcCommand::parse_bytes(frame, &frame_encoding);
+                    let command = if short_tth && matches!(name, b"$SA" | b"$SP") {
+                        let decoded = frame_encoding.decode(frame);
+                        let mut fields = decoded.split_ascii_whitespace();
+                        let (kind, hash, requester) = (fields.next(), fields.next(), fields.next());
+                        match (kind, hash, requester, fields.next()) {
+                            (Some(kind), Some(hash), Some(requester), None) if hash.parse::<dc_proto::TthValue>().is_ok() => {
+                                let source = if kind == "$SP" { format!("Hub:{requester}") } else { requester.to_owned() };
+                                NmdcCommand::Search { source, params: format!("F?T?0?9?TTH:{hash}") }
+                            }
+                            _ => continue,
+                        }
+                    } else { command };
+                    match command {
                         NmdcCommand::Lock { lock, .. } => {
                             if is_extended_lock(&lock) {
                                 let addressing = if cfg.ip64 { "IPv4 IP64" } else { "NATIP6" };
                                 let wallet_feature = if cfg.transfers.fdcx_local_address().is_empty() { "" } else { " FDCX" };
-                                let features = format!("$Supports NoGetINFO UserCommand UserIP2 TTHSearch TLS Avatar HubTopic HubURL {addressing} CCPM FailOver NickRule ZPipe0 ZLine NoHello QuickList SaltPass PortTest{wallet_feature}|");
+                                let chat_only = if cfg.chat_only { " ChatOnly" } else { "" };
+                                let features = format!("$Supports NoGetINFO UserCommand UserIP2 MCTo IN NickChange ClientNick TTHSearch TTHS ACTM TLS Avatar HubTopic HubURL {addressing} CCPM FailOver NickRule ZPipe0 ZLine NoHello QuickList SaltPass PortTest{wallet_feature}{chat_only}|");
                                 let _ = stream.write_all(features.as_bytes()).await;
                             }
                             let key = lock_to_key(&lock);
@@ -1187,6 +1269,10 @@ where
                                 && features.iter().any(|feature| feature == "FDCX");
                             ccpm_supported |= features.iter().any(|feature| feature == "CCPM");
                             avatar_supported |= features.iter().any(|feature| feature == "Avatar");
+                            nick_change |= features.iter().any(|name| name == "NickChange") && features.iter().any(|name| name == "ClientNick");
+                            mcto |= features.iter().any(|name| name == "MCTo");
+                            actm |= features.iter().any(|feature| feature == "ACTM");
+                            short_tth |= features.iter().any(|feature| feature == "TTHS");
                             tls_supported |= features.iter().any(|feature| feature == "TLS");
                             nat_ip6 |= !cfg.ip64 && features.iter().any(|feature| feature == "NATIP6");
                             ip64 |= cfg.ip64 && features.iter().any(|feature| feature == "IP64");
@@ -1274,7 +1360,7 @@ where
                                         let (manager, nick, encoding, hub) = (cfg.transfers.clone(), cfg.nick.clone(), enc.clone(), cfg.url.clone());
                                         tokio::spawn(async move {
                                             let _ = tokio::time::timeout(Duration::from_secs(300),
-                                                manager.serve_nmdc_incoming(receiver, secure, &nick, &from, &encoding, &hub)).await;
+                                                manager.serve_nmdc_incoming(receiver, secure, &nick, &from, &encoding, &hub, None)).await;
                                         });
                                     }
                                 } else if nat_peers.contains(&from) && offer.as_ref().is_none_or(|(_, deadline, _)| *deadline <= Instant::now()) {
@@ -1286,6 +1372,42 @@ where
                                     }
                                 }
                             }
+                        }
+                        NmdcCommand::Raw(line) if actm && authenticated && !cfg.chat_only && line.starts_with("$RCTM ") => {
+                            let peer = &line[6..];
+                            if peer == cfg.nick || peer.contains([' ', '|', '$']) || !users.contains_key(peer) {
+                                continue;
+                            }
+                            let Some(endpoint) = cfg.transfers.nmdc_endpoint(false, ip64 && hub_is_v6) else { continue; };
+                            let ip = users.get(peer).and_then(|user| user.ip.parse().ok());
+                            let Ok(receiver) = cfg.transfers.expect_nmdc(ip, false) else { continue; };
+                            actm_id = actm_id.wrapping_add(1);
+                            let token = actm_id;
+                            let line = format!("$CTM {peer}${}${token:04X}|", endpoint.port());
+                            if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                            let (manager, nick, peer, encoding, hub) = (cfg.transfers.clone(), cfg.nick.clone(), peer.to_owned(), enc.clone(), cfg.url.clone());
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(Duration::from_secs(300),
+                                    manager.serve_nmdc_incoming(receiver, false, &nick, &peer, &encoding, &hub, Some(token))).await;
+                            });
+                        }
+                        NmdcCommand::Raw(line) if actm && authenticated && !cfg.chat_only && line.starts_with("$CTM ") => {
+                            let mut fields = line[5..].split('$');
+                            let (Some(ip), Some(port), Some(token), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue; };
+                            let (Ok(port), Ok(id)) = (port.parse(), u16::from_str_radix(token, 16)) else { continue; };
+                            if token.len() != 4 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) { continue; }
+                            let Some(address) = peer_address(ip.trim_matches(['[', ']']), port, cfg.allow_private_peers) else { continue; };
+                            if !request.as_ref().is_some_and(|request| request.actm) { continue; }
+                            let Some(mut pending) = request.take().filter(|request| request.deadline > Instant::now() && !request.reply.is_closed()) else { continue; };
+                            let (manager, nick, encoding, hub) = (cfg.transfers.clone(), cfg.nick.clone(), enc.clone(), cfg.url.clone());
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    _ = pending.reply.closed() => {}
+                                    result = manager.fetch_nmdc(address, false, &nick, &pending.nick, &encoding, &pending.identifier, &hub, pending.download.as_ref(), Some(id)) => {
+                                        let _ = pending.reply.send(result);
+                                    }
+                                }
+                            });
                         }
                         NmdcCommand::Raw(ref line) if line.starts_with("$ConnectToMe ") => {
                             if let Some((target, address, sender, role)) = ccpm_connect_frame(line) {
@@ -1427,7 +1549,7 @@ where
                                     tokio::spawn(async move {
                                         tokio::select! {
                                             _ = r.reply.closed() => {}
-                                            result = manager.fetch_nmdc(addr, tls, &local_nick, &r.nick, &encoding, &r.identifier, &hub, r.download.as_ref()) => { let _ = r.reply.send(result); }
+                                            result = manager.fetch_nmdc(addr, tls, &local_nick, &r.nick, &encoding, &r.identifier, &hub, r.download.as_ref(), None) => { let _ = r.reply.send(result); }
                                         }
                                     });
                                 } else {
@@ -1653,6 +1775,66 @@ where
                                 timestamp: Utc::now().timestamp(),
                                 is_pm: false, outgoing: false,
                             }));
+                        }
+                        NmdcCommand::Raw(line) if authenticated && line.starts_with("$ClientNick ") => {
+                            let new_nick = &line[12..];
+                            if proposed_nick.as_ref().is_some_and(|(nick, expires)| nick == new_nick && *expires > Instant::now()) {
+                                proposed_nick = None;
+                                if let Some(mut own) = users.remove(&cfg.nick) {
+                                    own.nick = new_nick.to_owned();
+                                    own.cid = Cid::from_nmdc_nick(new_nick, &cfg.url).to_base32();
+                                    users.insert(own.nick.clone(), own);
+                                    changed = true;
+                                }
+                                cfg.nick = new_nick.to_owned();
+                                let line = nmdc_myinfo(cfg, advertised_active, local_addr.is_some(), ip64, ipv4_available);
+                                if stream.write_all(&enc.encode(&line)).await.is_err() { return false; }
+                            }
+                        }
+                        NmdcCommand::Raw(line) if authenticated && line.starts_with("$MCTo: ") => {
+                            if let Some((target, payload)) = line[7..].split_once(" $") {
+                                if target == cfg.nick {
+                                    if let Some((from, message)) = payload.split_once(' ') {
+                                        let _ = events.send(EngineEvent::Chat(ChatMessage {
+                                            hub_url: cfg.url.clone(), from: from.to_owned(), to: Some(target.to_owned()),
+                                            text: dc_proto::unescape_nmdc(message), timestamp: Utc::now().timestamp(),
+                                            is_pm: false, outgoing: false,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                        NmdcCommand::Raw(line) if line.starts_with("$IN ") => {
+                            if let Some((nick, updates)) = line[4..].split_once('$') {
+                                if nick.is_empty() || nick.len() > 160 || users.len() >= 100_000 && !users.contains_key(nick) {
+                                    continue;
+                                }
+                                let user = users.entry(nick.to_owned()).or_insert_with(|| OnlineUser {
+                                    nick: nick.to_owned(), cid: Cid::from_nmdc_nick(nick, &cfg.url).to_base32(), ..Default::default()
+                                });
+                                for field in updates.split('$') {
+                                    match field.as_bytes().first() {
+                                        Some(b'D') => user.description = dc_proto::unescape_nmdc(&field[1..]),
+                                        Some(b'C') => user.connection = dc_proto::unescape_nmdc(&field[1..]),
+                                        Some(b'E') => user.email = dc_proto::unescape_nmdc(&field[1..]),
+                                        Some(b'S') => user.share_bytes = field[1..].parse().unwrap_or(user.share_bytes),
+                                        Some(b'T') => {
+                                            for tag in field[1..].split_ascii_whitespace() {
+                                                match tag.as_bytes().first() {
+                                                    Some(b'c') => user.client = dc_proto::unescape_nmdc(&tag[1..]),
+                                                    Some(b's') => user.slots = tag[1..].parse().unwrap_or(user.slots),
+                                                    Some(b'm') => user.tcp_active = match tag[1..].as_bytes().get(usize::from(ip64 && hub_is_v6)) {
+                                                        Some(b'A') => Some(true), Some(b'P' | b'5') => Some(false), _ => None,
+                                                    },
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                changed = true;
+                            }
                         }
                         NmdcCommand::PrivateMessage { from, to, message } => {
                             let _ = events.send(EngineEvent::Chat(ChatMessage {
@@ -1896,8 +2078,9 @@ where
                         rcm.add_param(if keyprint.is_some() { "ADCS/0.10" } else { "ADC/1.0" });
                         rcm.add_param(&token);
                         if stream.write_all(rcm.to_wire().as_bytes()).await.is_err() { return false; }
-                        requests.insert(token, (PeerRequest { nick, identifier, download, reply, deadline: Instant::now() + Duration::from_secs(30) }, keyprint));
+                        requests.insert(token, (PeerRequest { actm: false, nick, identifier, download, reply, deadline: Instant::now() + Duration::from_secs(30) }, keyprint));
                     }
+                    HubCommand::ChangeNick(_) | HubCommand::MainChatTo { .. } => {}
                     HubCommand::Say(text) => {
                         if let Some(ref sid) = my_sid {
                             let mut msg = AdcMessage::new(AdcType::Broadcast, AdcCommand::Msg).with_from(sid);

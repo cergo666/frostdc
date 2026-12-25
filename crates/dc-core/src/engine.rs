@@ -811,10 +811,21 @@ impl DcEngineHandle {
                     );
                     let (reply, mut result) = tokio::sync::oneshot::channel();
                     let tx = &hubs[&source.hub_url];
+                    let legacy_path = self
+                        .state
+                        .read()
+                        .search_results
+                        .iter()
+                        .find(|result| {
+                            result.hub_url == source.hub_url
+                                && result.nick == source.nick
+                                && result.tth.as_deref() == Some(&item.tth)
+                        })
+                        .map(|result| result.file_path.clone());
                     let scheduled = tx.try_send(HubCommand::Fetch {
                         nick: source.nick,
                         identifier,
-                        download: Some(crate::transfer::NmdcDownload::Whole(item)),
+                        download: Some(crate::transfer::NmdcDownload::Whole(item, legacy_path)),
                         reply,
                     });
                     if scheduled.is_ok() {
@@ -1128,6 +1139,7 @@ impl DcEngineHandle {
                 transfers: self.transfers.clone(),
                 fdcx_relay: crate::nmdc_fdcx::relay_endpoint(&st.config.fdcx_relay),
                 ip64: st.config.nmdc_ip64,
+                chat_only: st.config.nmdc_chat_only,
                 url: trimmed.clone(),
                 failover_urls,
                 nick: fav
@@ -1247,7 +1259,14 @@ impl DcEngineHandle {
     pub async fn send_hub_message(&self, hub_url: &str, text: &str) -> Result<(), CoreError> {
         let tx = self.state.read().hub_txs.get(hub_url).cloned();
         if let Some(tx) = tx {
-            tx.send(HubCommand::Say(text.to_string()))
+            let command = if let Some(nick) = text.strip_prefix("/nick ") {
+                HubCommand::ChangeNick(nick.trim().to_owned())
+            } else if let Some((target, message)) = text.strip_prefix("/mcto ").and_then(|line| line.split_once(' ')) {
+                HubCommand::MainChatTo { target: target.to_owned(), message: message.to_owned() }
+            } else {
+                HubCommand::Say(text.to_string())
+            };
+            tx.send(command)
                 .await
                 .map_err(|_| CoreError::Hub(format!("hub disconnected: {hub_url}")))
         } else {

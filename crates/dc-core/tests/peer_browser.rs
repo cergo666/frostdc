@@ -993,3 +993,158 @@ async fn nmdc_fdcx_matches_address_and_peer_tls_pin() {
         fixture.abort();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn nmdc_chat_only_and_nick_mcto_commands() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine().await;
+        let handle = engine.handle();
+        let mut cfg = handle.config();
+        cfg.nmdc_chat_only = true;
+        handle.save_config(cfg).unwrap();
+
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", hub.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
+            read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
+            socket.get_mut().write_all(b"$Supports NickChange ClientNick MCTo|$Hello Tester|").await.unwrap();
+            let info_bytes = read_until(&mut socket, b'|', b"$MyINFO ").await;
+            let info = String::from_utf8_lossy(&info_bytes).into_owned();
+            assert!(info.contains(",S:0>$ $100\x01$$0$|"), "unexpected MyINFO: {info}");
+            socket.get_mut().write_all(b"$MyINFO $ALL Bob <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x01$$123$|").await.unwrap();
+
+            let nick_cmd = read_until(&mut socket, b'|', b"$NickChange ").await;
+            assert_eq!(nick_cmd, b"$NickChange Tester NewNick|");
+            socket.get_mut().write_all(b"$ClientNick NewNick|").await.unwrap();
+            let updated_bytes = read_until(&mut socket, b'|', b"$MyINFO $ALL NewNick ").await;
+            let updated_info = String::from_utf8_lossy(&updated_bytes).into_owned();
+            assert!(updated_info.contains(",S:0>$"));
+
+            let mcto = read_until(&mut socket, b'|', b"$MCTo: ").await;
+            assert_eq!(mcto, b"$MCTo: Bob $NewNick hello &#124; world|");
+            socket.get_mut().write_all(b"$MCTo: NewNick $Bob hi &#124; there|").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle.snapshot().hubs.first().is_some_and(|h| h.connected && h.users.iter().any(|u| u.nick == "Bob")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let fetch_err = handle.fetch_peer_filelist(&url, "Bob").await.unwrap_err().to_string();
+        assert!(fetch_err.contains("Только чат"), "unexpected err: {fetch_err}");
+
+        handle.send_hub_message(&url, "/nick NewNick").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.send_hub_message(&url, "/mcto Bob hello | world").await.unwrap();
+
+        while !handle.snapshot().hubs.first().is_some_and(|h| h.messages.iter().any(|m| m.from == "Bob" && m.text == "hi | there")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn nmdc_tths_short_search_and_maxed_out_position() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine().await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", hub.local_addr().unwrap());
+        let peer_addr = peer.local_addr().unwrap();
+        let tth = compute_subtree_root(b"sample").to_base32();
+
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|").await.unwrap();
+            read_until(&mut socket, b'|', b"$ValidateNick Tester").await;
+            socket.get_mut().write_all(b"$Supports TTHSearch TTHS|$Hello Tester|").await.unwrap();
+            read_until(&mut socket, b'|', b"$MyINFO ").await;
+            socket.get_mut().write_all(b"$MyINFO $ALL Peer <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x11$$123$|").await.unwrap();
+
+            let sp_bytes = read_until(&mut socket, b'|', b"$SP ").await;
+            let sp = String::from_utf8_lossy(&sp_bytes).into_owned();
+            assert!(sp.ends_with(" Tester|"), "expected $SP <tth> Tester|, got {sp}");
+
+            read_until(&mut socket, b'|', b"$RevConnectToMe Tester Peer|").await;
+            socket.get_mut().write_all(format!("$ConnectToMe Tester {peer_addr}|").as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let peer_task = tokio::spawn(async move {
+            let mut socket = BufReader::new(peer.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$MyNick Peer|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Supports ADCGet|$Direction Upload 42|$Key Test|").await.unwrap();
+            read_until(&mut socket, b'|', b"$ADCGET file files.xml.bz2 ").await;
+            socket.get_mut().write_all(b"$MaxedOut 3|").await.unwrap();
+        });
+
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle.snapshot().hubs.first().is_some_and(|h| h.connected && h.users.iter().any(|u| u.nick == "Peer")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.search_on_hub(dc_core::SearchQuery { tth: Some(tth), ..Default::default() }, Some(&url)).await;
+        let err = handle.fetch_peer_filelist(&url, "Peer").await.unwrap_err().to_string();
+        assert!(err.contains("Позиция в очереди: 3"), "unexpected err: {err}");
+        peer_task.await.unwrap();
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn nmdc_bzlist_legacy_filelist_roundtrip() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_dir, engine) = engine().await;
+        let handle = engine.handle();
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("dchub://{}", hub.local_addr().unwrap());
+        let peer_addr = peer.local_addr().unwrap();
+
+        let bzlist_data = {
+            use std::io::Write;
+            let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+            enc.write_all(b"Docs\r\n\treadme.txt|42\r\n").unwrap();
+            enc.finish().unwrap()
+        };
+
+        let fixture = tokio::spawn(async move {
+            let mut socket = BufReader::new(hub.accept().await.unwrap().0);
+            login_fixture(&mut socket, "BZList Hub").await;
+            socket.get_mut().write_all(b"$MyINFO $ALL Peer <Test V:1.0,M:A,H:1/0/0,S:1>$ $100\x11$$42$|").await.unwrap();
+            read_until(&mut socket, b'|', b"$RevConnectToMe Tester Peer|").await;
+            socket.get_mut().write_all(format!("$ConnectToMe Tester {peer_addr}|").as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let peer_task = tokio::spawn(async move {
+            let mut socket = BufReader::new(peer.accept().await.unwrap().0);
+            socket.get_mut().write_all(b"$MyNick Peer|$Lock EXTENDEDPROTOCOLABCABCABCABCABCABC Pk=Test|$Supports BZList|$Direction Upload 42|$Key Test|").await.unwrap();
+            let get = read_until(&mut socket, b'|', b"$Get ").await;
+            assert_eq!(get, b"$Get MyList.bz2$1|");
+            socket.get_mut().write_all(format!("$FileLength {}|", bzlist_data.len()).as_bytes()).await.unwrap();
+            read_until(&mut socket, b'|', b"$Send|").await;
+            socket.get_mut().write_all(&bzlist_data).await.unwrap();
+        });
+
+        handle.connect_hub(&url, Vec::new()).await.unwrap();
+        while !handle.snapshot().hubs.first().is_some_and(|h| h.connected && h.users.iter().any(|u| u.nick == "Peer")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _list_key = handle.fetch_peer_filelist(&url, "Peer").await.unwrap();
+        let lists = handle.loaded_filelists();
+        let list = &lists[0].1;
+        assert_eq!(list.dirs.len(), 1);
+        assert_eq!(list.dirs[0].name, "Docs");
+        assert_eq!(list.dirs[0].files[0].name, "readme.txt");
+        assert_eq!(list.dirs[0].files[0].size, 42);
+        peer_task.await.unwrap();
+        handle.shutdown().await;
+        fixture.abort();
+    }).await.unwrap();
+}

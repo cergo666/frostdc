@@ -21,6 +21,7 @@ pub fn load(ui: &MainWindow, c: &AppConfig) {
     ui.set_external_ip(c.external_ip.clone().into());
     ui.set_external_ip6(c.external_ip6.clone().into());
     ui.set_ip64(c.nmdc_ip64);
+    ui.set_chat_only(c.nmdc_chat_only);
     ui.set_udp(c.udp_port.to_string().into());
     ui.set_tls(c.tls_port.to_string().into());
     ui.set_dht_port(c.dht_port.to_string().into());
@@ -94,6 +95,7 @@ pub fn read(ui: &MainWindow, mut c: AppConfig) -> Result<AppConfig> {
         _ => IncomingMode::Upnp,
     };
     c.nmdc_ip64 = ui.get_ip64();
+    c.nmdc_chat_only = ui.get_chat_only();
     let ip6 = ui.get_external_ip6();
     c.external_ip6 = ip6.trim().to_owned();
     if c.nmdc_ip64 && !c.external_ip6.is_empty() {
